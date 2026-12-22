@@ -986,12 +986,17 @@ fn pass_ends_agree(
 /// Ticks the aux may stay dark after the torch wants a colour.
 const AUX_CATCH_UP_TICKS: u8 = 2;
 
+/// Failed updates in a row the firmware may make to turn the aux off, typed out
+/// rather than taken from `aw2016::OFF_RETRIES`.
+const AUX_OFF_TRIES: u8 = 4;
+
 #[derive(Default)]
 struct AuxWatch {
     behind: u8,
     sessions: u32,
     failures: u32,
-    gave_up: Option<Aux>,
+    want: Option<Aux>,
+    failed: u8,
 }
 
 impl AuxWatch {
@@ -1002,18 +1007,17 @@ impl AuxWatch {
         if started > 1 {
             return Err(format!("turns the TWI host on {started} times in one pass"));
         }
-        if self.gave_up.is_some_and(|gave_up| gave_up != want) {
-            self.gave_up = None;
+        if self.want != Some(want) {
+            (self.want, self.failed) = (Some(want), 0);
         }
-        if started > 0 && self.gave_up == Some(want) {
+        let tries = if want == Aux::Off { AUX_OFF_TRIES } else { 1 };
+        if started > 0 && self.failed >= tries {
             return Err(format!(
-                "tries the AW2016 again with the torch still wanting {want:?}, after a failed \
-                 update: it gives up until the colour changes"
+                "tries the AW2016 again with the torch still wanting {want:?}, after {tries} \
+                 failed updates: it gives up until the colour changes"
             ));
         }
-        if failed {
-            self.gave_up = Some(want);
-        }
+        self.failed = self.failed.saturating_add(u8::from(failed));
         if twi.fault != Fault::None {
             return Ok(());
         }
