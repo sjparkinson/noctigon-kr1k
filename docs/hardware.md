@@ -69,10 +69,11 @@ The board likely has no 32 kHz crystal, since its pins are PA0 and PA1. The stoc
 
 The aux LEDs are on an Awinic AW2016 at I²C address 0x64 on TWI0. The stock firmware maps red to channel 1, green to 0 and blue to 2. Confirmed from source, and blue and red showed right on this torch.
 
-From its datasheet (V1.3), confirmed for the chip.
+From its datasheet (V1.4), confirmed for the chip.
 
 - Up to 400 kHz, with external pull-ups of 1 to 10 kΩ.
-- VBAT 2.5 to 5.5 V. V1.3 says VBAT has to rise from 0 in under 1 ms for its configuration to load.
+- The bus is specified for a 1.8 to 3.3 V interface, and 6.0 V is the absolute maximum on SDA and SCL. Pull-ups to the cell would be outside the first and inside the second. Where this board's go is unknown.
+- VBAT 2.5 to 5.5 V. V1.4 says VBAT has to rise from 0 in under 1 ms for its configuration to load.
 - Holding SCL low for over 130 ms shuts it down and resets every register.
 - Standby is 2 µA typical and 10 µA at most. Active with every output off is 100 µA typical.
 - It gives no wait after CHIPEN. Two other drivers wait 1 to 2 ms, so a wait is likely needed.

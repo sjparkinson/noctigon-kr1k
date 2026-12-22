@@ -1,5 +1,5 @@
 //! The AW2016, the I2C LED driver the KR1K's RGB aux hang off, and what to
-//! write to it for each [`Aux`]. The facts are its datasheet's (Awinic, V1.3).
+//! write to it for each [`Aux`]. The facts are its datasheet's (Awinic, V1.4).
 
 use crate::board::{AUX_BLUE, AUX_GREEN, AUX_RED};
 use crate::ui::Aux;
