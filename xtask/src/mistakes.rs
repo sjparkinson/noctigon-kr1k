@@ -371,7 +371,7 @@ const MISTAKES: &[Mistake] = &[
         find: "    out!(reg::GPR_GPR2, 0);\n    let pressed = switch_pressed();\n",
         replace: "    let pressed = switch_pressed();\n",
         stage: Stage::Simulator,
-        expect: "resting, with an edge on every slow tick: tick",
+        expect: "the firmware ran 2 passes on this tick, but the library 1",
     },
     Mistake {
         name: "high-byte-first",
@@ -543,6 +543,62 @@ const MISTAKES: &[Mistake] = &[
         replace: "const TWI_POLLS: u16 = 1200;\n",
         stage: Stage::Simulator,
         expect: "with the fastest ticks and SCL held low",
+    },
+    Mistake {
+        name: "wait-without-cli",
+        file: HW,
+        find: "        unsafe { asm!(\"cli\", options(nostack)) };\n        \
+               if read(reg::GPR_GPR0)",
+        replace: "        if read(reg::GPR_GPR0)",
+        stage: Stage::Simulator,
+        expect: "sleeps with a tick its handler has already flagged",
+    },
+    Mistake {
+        name: "switch-edge-checked-before-cli",
+        file: HW,
+        find: "        unsafe { asm!(\"cli\", options(nostack)) };\n        \
+               if read(reg::GPR_GPR0) & TICK != 0 {\n            \
+               out!(reg::GPR_GPR0, 0);\n            break Some(Wake::Tick);\n        }\n        \
+               if read(reg::GPR_GPR2) != 0 {\n",
+        replace: "        let switched = read(reg::GPR_GPR2) != 0;\n        \
+                  unsafe { asm!(\"cli\", options(nostack)) };\n        \
+                  if read(reg::GPR_GPR0) & TICK != 0 {\n            \
+                  out!(reg::GPR_GPR0, 0);\n            break Some(Wake::Tick);\n        }\n        \
+                  if switched {\n",
+        stage: Stage::Simulator,
+        expect: "sleeps on the slow PIT with a switch edge",
+    },
+    Mistake {
+        name: "halt-leaves-the-twi-host-on",
+        file: HW,
+        find: "    write(reg::TWI0_MCTRLA, 0);\n    write(reg::RTC_PITINTCTRL, 0);\n",
+        replace: "    write(reg::RTC_PITINTCTRL, 0);\n",
+        stage: Stage::Simulator,
+        expect: "sleeps with the TWI host on",
+    },
+    Mistake {
+        name: "halt-leaves-pd4s-flag-up",
+        file: HW,
+        find: "    out!(reg::VPORTD_INTFLAGS, 1 << SWITCH);\n    prepare_sleep(true);\n",
+        replace: "    prepare_sleep(true);\n",
+        stage: Stage::Simulator,
+        expect: "stops for good with PD4's interrupt flag still up",
+    },
+    Mistake {
+        name: "nacked-value-ignored",
+        file: HW,
+        find: "        sent = twi_send(byte, polls);\n",
+        replace: "        _ = twi_send(byte, polls);\n",
+        stage: Stage::Simulator,
+        expect: "with the AW2016 refusing every value",
+    },
+    Mistake {
+        name: "failed-update-ignored-while-lit",
+        file: MAIN,
+        find: "            && !hw::set_aux(update)\n",
+        replace: "            && !hw::set_aux(update)\n            && !torch.output().enable\n",
+        stage: Stage::Simulator,
+        expect: "with the AW2016 gone while lit",
     },
 ];
 
