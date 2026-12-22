@@ -566,10 +566,11 @@ fn spin(loops: u8) {
     }
 }
 
-/// Loops of [`spin`] for DAC0's output to fall to 0, about 20 µs, against a
-/// typical settling time of 7 µs (table 38-23). How fast PD6 really falls is
-/// unmeasured, so this is a guess.
-const DAC_FALLS: u8 = 27;
+/// Loops of [`spin`] for DAC0's output to fall to 0, about 150 µs. Table
+/// 38-23's settling time is for a rising step, and the 1 µA the DAC sinks
+/// takes about 125 µs to bring its 50 pF load down from 2.5 V. What's on PD6
+/// here, and so how fast it really falls, is unmeasured.
+const DAC_FALLS: u8 = 200;
 
 /// Loops of [`spin`] for a change of reference to settle, about 3 µs against
 /// the 2 µs of table 38-18.
