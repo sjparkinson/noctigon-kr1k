@@ -265,6 +265,14 @@ const MISTAKES: &[Mistake] = &[
         stage: Stage::Simulator,
         expect: "with VDDIO2 dipping for less than a tick: tick",
     },
+    Mistake {
+        name: "sync-waited-on-for-ever",
+        file: HW,
+        find: "        reads = left;\n",
+        replace: "        reads = left.max(1);\n",
+        stage: Stage::Simulator,
+        expect: "waiting for a sync that never comes",
+    },
     // Power-up likely sets the flag, and left up it puts out every light at once.
     Mistake {
         name: "vddio2-flag-never-cleared",
