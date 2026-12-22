@@ -219,11 +219,15 @@ impl fmt::Display for SerialNumber {
 
 pub struct Programmer<W: Wire> {
     wire: W,
+    erase_sent: bool,
 }
 
 impl<W: Wire> Programmer<W> {
     pub fn connect(wire: W) -> Result<Self> {
-        let mut p = Self { wire };
+        let mut p = Self {
+            wire,
+            erase_sent: false,
+        };
         if p.init_link().is_err() {
             p.wire.double_break().map_err(io_error)?;
             p.init_link()?;
@@ -359,9 +363,24 @@ impl<W: Wire> Programmer<W> {
     /// CHER (DS §11.3.2.3.8). Only reached unlocked, so it's never an unlock.
     pub fn chip_erase(&mut self) -> Result<()> {
         self.wait_nvm()?;
+        self.erase_sent = true;
         self.nvm_command(NVM_CHIP_ERASE)?;
         let erased = self.wait_nvm();
         self.clear_command(erased)
+    }
+
+    /// Whether flash may no longer hold what it did on connecting.
+    pub const fn erase_sent(&self) -> bool {
+        self.erase_sent
+    }
+
+    /// For after a failed write, so leaving doesn't start part of an image. A
+    /// blank chip runs 0xFFFF, which likely touches no pin, unconfirmed.
+    pub fn blank_flash(&mut self) -> Result<()> {
+        self.init_link()?;
+        self.settle_nvm()?;
+        self.chip_erase()?;
+        self.verify_flash(&[])
     }
 
     /// A word only lands on a page this call erased (DS §11.3.2.3.1).
@@ -413,6 +432,14 @@ impl<W: Wire> Programmer<W> {
             self.wait_nvm()
         });
         self.clear_command(written)
+    }
+
+    /// All of flash, which has to be blank past the end of the image.
+    pub fn verify_flash(&mut self, image: &[u8]) -> Result<()> {
+        fits_flash(image)?;
+        let mut whole = image.to_vec();
+        whole.resize(map::FLASH_SIZE, 0xFF);
+        self.verify(map::UPDI_FLASH, &whole)
     }
 
     pub fn verify(&mut self, addr: impl Into<u32>, data: &[u8]) -> Result<()> {

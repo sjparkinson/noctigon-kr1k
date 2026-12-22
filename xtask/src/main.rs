@@ -479,12 +479,41 @@ fn program<W: Wire>(
 
     let mut p = connect()?;
     let written = write_and_verify(&mut p, flash, eeprom);
+    let blanked = (written.is_err() && p.erase_sent()).then(|| {
+        eprintln!("that failed, so erasing flash rather than starting part of an image");
+        p.blank_flash()
+    });
     // Leave programming mode even after a failure, and report the first error.
-    let left = p.leave();
-    written?;
-    left?;
-    eprintln!("verified and restarted");
-    Ok(())
+    let left = p.leave().map(drop);
+    match (written, left) {
+        (Ok(()), Ok(())) => {
+            eprintln!("verified and restarted");
+            Ok(())
+        }
+        (Ok(()), Err(e)) => Err(format!(
+            "everything was written and verified, but the chip couldn't be restarted: {e}. \
+             Take the probe off, and it starts when it next gets power"
+        )),
+        (Err(e), left) => Err(failed(&e, blanked, left)),
+    }
+}
+
+fn failed(error: &str, blanked: Option<Result<(), String>>, left: Result<(), String>) -> String {
+    let flash = match blanked {
+        None => "Nothing was erased or written".into(),
+        Some(Ok(())) => "Flash is now erased, so there's no firmware on the torch. Leave the cell \
+                         out and run the same command again"
+            .into(),
+        Some(Err(e)) => format!(
+            "Flash is now erased or incomplete, and erasing it again failed too: {e}. Leave the \
+             cell out and run the same command again"
+        ),
+    };
+    let left = left.map_or_else(
+        |e| format!(". The chip may still be in programming mode, since leaving it failed: {e}"),
+        |()| String::new(),
+    );
+    format!("{error}. {flash}{left}")
 }
 
 fn write_and_verify<W: Wire>(
@@ -494,7 +523,7 @@ fn write_and_verify<W: Wire>(
 ) -> Result<(), String> {
     eprintln!("erasing and writing {} bytes of flash", flash.len());
     p.erase_and_write_flash(flash)?;
-    p.verify(map::UPDI_FLASH, flash)?;
+    p.verify_flash(flash)?;
     if let Some(eeprom) = eeprom {
         eprintln!("writing EEPROM");
         p.write_eeprom(eeprom)?;
@@ -559,11 +588,13 @@ fn run(command: &mut Command) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
 
     use super::updi::tests::fake::Dd20;
     use super::updi::tests::images;
-    use super::updi::{Programmer, SerialNumber};
+    use super::updi::{Programmer, SerialNumber, Wire};
     use super::{
         TempDir, backup_from, chip_build, commas, crc, firmware_build, ihex, layout, load, program,
         read_firmware, read_hex, restore_onto, root, row, signed, stamp, this_boards_hex, write,
@@ -976,6 +1007,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("WRITEPROTECT"), "{err}");
+        assert!(err.contains("Flash is now erased, so"), "{err}");
+        assert!(err.contains("run the same command again"), "{err}");
+        assert!(dd.flash.iter().all(|&b| b == 0xFF), "part of an image left");
+        assert_eq!(dd.chip_erases, 2);
         assert_eq!(dd.page_erases, 1);
         assert_eq!(dd.word_writes, 99);
         assert_eq!(dd.eeprom_writes, 0);
@@ -995,10 +1030,163 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert_eq!(err, "timed out waiting for the NVM controller");
+        assert!(err.starts_with("timed out waiting for the NVM"), "{err}");
+        assert!(err.contains("erased or incomplete"), "{err}");
         assert_eq!(dd.page_erases + dd.word_writes, 0);
         assert_eq!(dd.lost_while_busy, 0);
         assert_eq!(dd.resets, 2, "one reset to enter and one to leave");
         dd.assert_let_go();
+    }
+
+    type Spoil<'a> = dyn FnMut(&mut [u8]) + 'a;
+
+    struct BadLine<'a> {
+        dd: &'a mut Dd20,
+        bytes_left: usize,
+        spoil: Box<Spoil<'a>>,
+    }
+
+    impl<'a> BadLine<'a> {
+        fn cut_after(dd: &'a mut Dd20, bytes_left: usize) -> Self {
+            Self {
+                dd,
+                bytes_left,
+                spoil: Box::new(|_| {}),
+            }
+        }
+
+        fn spoiling(dd: &'a mut Dd20, spoil: impl FnMut(&mut [u8]) + 'a) -> Self {
+            Self {
+                dd,
+                bytes_left: usize::MAX,
+                spoil: Box::new(spoil),
+            }
+        }
+    }
+
+    impl Wire for BadLine<'_> {
+        fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+            let through = bytes.len().min(self.bytes_left);
+            self.bytes_left -= through;
+            self.dd.send(&bytes[..through])?;
+            if through < bytes.len() {
+                return Err(io::Error::other("the line went"));
+            }
+            Ok(())
+        }
+
+        fn recv(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            self.dd.recv(buf)?;
+            (self.spoil)(buf);
+            Ok(())
+        }
+
+        fn double_break(&mut self) -> io::Result<()> {
+            self.dd.double_break()
+        }
+
+        fn now(&self) -> Instant {
+            self.dd.now()
+        }
+    }
+
+    fn program_over(line: BadLine, flash: &[u8], eeprom: Option<&[u8]>) -> Result<(), String> {
+        program(|| Programmer::connect_for_programming(line), flash, eeprom)
+    }
+
+    #[test]
+    fn a_line_cut_anywhere_says_what_it_left_and_the_next_run_works() {
+        let image = crc::sign(&[0x12; 700], &stamp::TEST).unwrap();
+        let old = chip().flash;
+        let mut whole = chip();
+        program_over(BadLine::cut_after(&mut whole, usize::MAX), &image, None).unwrap();
+
+        for cut in (0..600).chain((600..whole.sent).step_by(41)) {
+            let mut dd = chip();
+            let err = program_over(BadLine::cut_after(&mut dd, cut), &image, None).unwrap_err();
+            assert!(err.contains("the line went"), "{cut}: {err}");
+            if dd.chip_erases == 0 {
+                assert!(dd.flash == old, "{cut}: flash changed");
+            } else if dd.flash == image {
+                let known = err.contains("written and verified, but the chip couldn't")
+                    || err.contains("erased or incomplete");
+                assert!(known, "{cut}: {err}");
+            } else {
+                assert!(err.contains("erased or incomplete"), "{cut}: {err}");
+                assert!(err.contains("run the same command again"), "{cut}: {err}");
+                assert!(err.contains("leaving it failed"), "{cut}: {err}");
+            }
+
+            dd.double_break().unwrap();
+            let again = program_over(BadLine::cut_after(&mut dd, usize::MAX), &image, None);
+            assert_eq!(again, Ok(()), "{cut}");
+            assert!(dd.flash == image, "{cut}: flash isn't the image");
+            dd.assert_let_go();
+        }
+    }
+
+    #[test]
+    fn a_chip_that_cant_be_restarted_after_a_good_flash_says_so() {
+        let mut whole = chip();
+        program_over(BadLine::cut_after(&mut whole, usize::MAX), &[0x12], None).unwrap();
+
+        let mut dd = chip();
+        let line = BadLine::cut_after(&mut dd, whole.sent - 1);
+        let err = program_over(line, &[0x12], None).unwrap_err();
+        assert!(
+            err.starts_with("everything was written and verified"),
+            "{err}"
+        );
+        assert_eq!(dd.chip_erases, 1);
+    }
+
+    #[test]
+    fn a_failed_verify_leaves_flash_blank() {
+        let mut spoilt = false;
+        let mut dd = chip();
+        let once = BadLine::spoiling(&mut dd, |buf| {
+            if buf.len() == 256 && !spoilt {
+                buf[7] ^= 0x10;
+                spoilt = true;
+            }
+        });
+        let err = program_over(once, &[0x12; 200], None).unwrap_err();
+        assert!(err.contains("verify failed at 0x800007"), "{err}");
+        assert!(err.contains("Flash is now erased, so"), "{err}");
+        assert!(dd.flash.iter().all(|&b| b == 0xFF), "part of an image left");
+        dd.assert_let_go();
+
+        let mut dd = chip();
+        let always = BadLine::spoiling(&mut dd, |buf| {
+            if buf.len() == 256 {
+                buf[7] ^= 0x10;
+            }
+        });
+        let err = program_over(always, &[0x12; 200], None).unwrap_err();
+        assert!(err.contains("erasing it again failed too: verify"), "{err}");
+        dd.assert_let_go();
+    }
+
+    #[test]
+    fn a_failed_eeprom_write_leaves_flash_blank_too() {
+        let mut dd = chip();
+        dd.write_error_at = Some(1 + 100 + 3);
+        let line = BadLine::cut_after(&mut dd, usize::MAX);
+        let err = program_over(line, &[0x12; 200], Some(&[0x34; 40])).unwrap_err();
+        assert!(err.contains("Flash is now erased, so"), "{err}");
+        assert_eq!(dd.eeprom_writes, 3);
+        assert!(dd.flash.iter().all(|&b| b == 0xFF), "flash was left");
+        dd.assert_let_go();
+    }
+
+    #[test]
+    fn bytes_left_over_past_a_short_image_fail_the_verify() {
+        let mut dd = Dd20::new();
+        dd.flash[0x2000] = 0x42;
+        dd.ignores_erases = true;
+        let line = BadLine::cut_after(&mut dd, usize::MAX);
+        let err = program_over(line, &[0x12; 200], None).unwrap_err();
+        assert!(err.contains("verify failed at 0x802000"), "{err}");
+        assert!(err.contains("erased or incomplete"), "{err}");
     }
 }
