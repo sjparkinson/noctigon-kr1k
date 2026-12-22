@@ -36,7 +36,7 @@ mod world;
 use std::env;
 use std::fmt::Display;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -376,10 +376,11 @@ impl Chip {
     }
 }
 
-/// `dir` with any links followed, if it's empty or doesn't exist yet.
+/// `dir` with any links followed, made if it isn't there, if it's empty and can
+/// be written to.
 fn vacant(dir: &Path) -> Result<PathBuf, String> {
     if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
-        return Ok(dir.to_path_buf());
+        fs::create_dir_all(dir).map_err(at(dir))?;
     }
     let dir = fs::canonicalize(dir).map_err(at(dir))?;
     let held = fs::read_dir(&dir)
@@ -398,32 +399,25 @@ fn vacant(dir: &Path) -> Result<PathBuf, String> {
             name.display()
         ))
     })?;
+    let probe = dir.join("writable");
+    write_new(&probe, "")?;
+    fs::remove_file(&probe).map_err(at(&probe))?;
     Ok(dir)
 }
 
-/// Whole or not at all, since `restore` would take a mix of two backups.
+/// The serial number goes last, since `restore` refuses a backup without one.
 fn save(chip: &Chip, dir: &Path) -> Result<(), String> {
-    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-        return Err(format!("{} can't be a backup's directory", dir.display()));
-    };
-    let mut partial = name.to_os_string();
-    partial.push(format!(".partial-{}", std::process::id()));
-    let partial = parent.join(partial);
-
-    fs::create_dir_all(parent).map_err(at(parent))?;
-    fs::create_dir(&partial).map_err(at(&partial))?;
-    let saved = chip
-        .parts()
-        .into_iter()
-        .try_for_each(|(name, bytes)| {
-            write(
-                &partial.join(name).with_extension("hex"),
-                &ihex::encode(bytes),
-            )
-        })
-        .and_then(|()| fs::rename(&partial, dir).map_err(at(dir)));
+    let mut written = Vec::new();
+    let saved = chip.parts().into_iter().try_for_each(|(name, bytes)| {
+        let path = dir.join(name).with_extension("hex");
+        write_new(&path, &ihex::encode(bytes))?;
+        written.push(path);
+        Ok(())
+    });
     if saved.is_err() {
-        _ = fs::remove_dir_all(&partial);
+        for path in written {
+            _ = fs::remove_file(path);
+        }
     }
     saved
 }
@@ -614,6 +608,18 @@ fn read_hex(path: &Path) -> Result<Vec<u8>, String> {
 
 fn write(path: &Path, contents: &str) -> Result<(), String> {
     fs::write(path, contents).map_err(at(path))
+}
+
+/// Refuses to overwrite, and leaves nothing if it can't write it all.
+fn write_new(path: &Path, contents: &str) -> Result<(), String> {
+    let mut file = fs::File::create_new(path).map_err(at(path))?;
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        _ = fs::remove_file(path);
+    }
+    written.map_err(at(path))
 }
 
 fn at<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ {
@@ -891,18 +897,38 @@ mod tests {
     }
 
     #[test]
+    fn backup_writes_into_the_directory_its_given_rather_than_replacing_it() {
+        use std::os::unix::fs::MetadataExt;
+        let scratch = Scratch::new("same-directory");
+        let dir = scratch.backup();
+        fs::create_dir_all(&dir).unwrap();
+        let before = fs::metadata(&dir).unwrap().ino();
+        backup_from(on(&mut chip()), &dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().ino(), before);
+    }
+
+    #[test]
+    fn backup_refuses_somewhere_it_cant_write_before_it_opens_the_port() {
+        let scratch = Scratch::new("not-a-directory");
+        let file = scratch.0.path().join("file");
+        write(&file, "kept").unwrap();
+        assert!(backup_from(no_port, &file.join("torch")).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "kept");
+    }
+
+    #[test]
     fn a_backup_that_cant_be_put_in_place_leaves_nothing_behind() {
         let scratch = Scratch::new("in-the-way");
         let dir = scratch.backup();
         let mut dd = chip();
         let open = on(&mut dd);
         let late = || {
-            fs::create_dir_all(&dir).unwrap();
-            write(&dir.join("notes"), "kept").unwrap();
+            write(&dir.join("serial.hex"), "kept").unwrap();
             open()
         };
         assert!(backup_from(late, &dir).is_err());
-        assert_eq!(names_in(&dir), ["notes"]);
+        assert_eq!(names_in(&dir), ["serial.hex"]);
+        assert_eq!(fs::read_to_string(dir.join("serial.hex")).unwrap(), "kept");
         assert_eq!(names_in(dir.parent().unwrap()), ["torch"]);
         dd.assert_let_go();
     }
@@ -925,7 +951,7 @@ mod tests {
             let err = backup_from(|| Ok(line), &dir).unwrap_err();
             assert!(err.contains("two reads of the"), "{name}: {err}");
             assert!(err.contains("Nothing was saved"), "{name}: {err}");
-            assert!(!dir.exists(), "{name}");
+            assert!(names_in(&dir).is_empty(), "{name}");
             dd.assert_let_go();
         }
     }
