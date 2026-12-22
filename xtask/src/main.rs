@@ -118,21 +118,22 @@ fn build() -> Result<(elf::Elf, sim::Report), String> {
 }
 
 fn firmware_build(root: &Path) -> Command {
+    chip_build(
+        root,
+        &["--bins", "--example", "link", "--example", "guards"],
+    )
+}
+
+/// `CARGO_TARGET_DIR` or `build.target-dir` would leave [`ELF`] a stale build.
+fn chip_build(root: &Path, targets: &[&str]) -> Command {
     let mut build = Command::new(cargo());
-    build.current_dir(root).args([
-        "build",
-        "--package",
-        "kr1k",
-        "--bins",
-        "--example",
-        "link",
-        "--example",
-        "guards",
-        "--release",
-        "--target",
-        "avr-none",
-        "-Zbuild-std=core",
-    ]);
+    build
+        .current_dir(root)
+        .args(["build", "--package", "kr1k"])
+        .args(targets)
+        .args(["--release", "--target", "avr-none", "-Zbuild-std=core"])
+        .arg("--target-dir")
+        .arg(root.join("target"));
     build
 }
 
@@ -521,35 +522,34 @@ fn run(command: &mut Command) -> Result<(), String> {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     use super::updi::tests::fake::Dd20;
     use super::updi::tests::images;
     use super::updi::{Programmer, SerialNumber};
     use super::{
-        TempDir, backup_from, cargo, commas, crc, ihex, layout, load, program, read_hex,
-        restore_onto, root, row, signed, stamp, this_boards_hex, write,
+        TempDir, backup_from, chip_build, commas, crc, firmware_build, ihex, layout, load, program,
+        read_hex, restore_onto, root, row, signed, stamp, this_boards_hex, write,
     };
 
-    /// Built for the chip the way `firmware_build` builds the firmware.
     fn build_example(name: &str) -> (bool, String) {
-        let output = Command::new(cargo())
-            .current_dir(root())
-            .args([
-                "build",
-                "--package",
-                "kr1k",
-                "--example",
-                name,
-                "--release",
-                "--target",
-                "avr-none",
-                "-Zbuild-std=core",
-            ])
-            .output()
-            .unwrap();
+        let output = chip_build(&root(), &["--example", name]).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         (output.status.success(), stderr)
+    }
+
+    #[test]
+    fn every_chip_build_goes_where_its_elf_is_read_from() {
+        for build in [
+            firmware_build(Path::new("/tree")),
+            chip_build(Path::new("/tree"), &["--example", "panics"]),
+        ] {
+            let args: Vec<_> = build.get_args().collect();
+            assert!(
+                args.windows(2)
+                    .any(|a| a == ["--target-dir", "/tree/target"]),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
