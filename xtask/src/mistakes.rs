@@ -65,11 +65,9 @@ const MISTAKES: &[Mistake] = &[
     Mistake {
         name: "dac-before-the-boost-starts",
         file: MAIN,
-        find: "        if let Some(output) = output_changes.update(torch.output()) {\n            \
-               hw::set_output(output);\n",
-        replace: "        if let Some(output) = \
-                  output_changes.update(kr1k::ramp::output(torch.level())) {\n            \
-                  hw::set_output(output);\n            hw::set_output(output);\n",
+        find: "            hw::set_output(output);\n",
+        replace: "            hw::set_output(output);\n            \
+                  hw::set_output(kr1k::ramp::Output { dac: 1, ..output });\n",
         stage: Stage::Simulator,
         expect: "the stock firmware gives the boost converter",
     },
@@ -98,6 +96,33 @@ const MISTAKES: &[Mistake] = &[
         replace: "",
         stage: Stage::Simulator,
         expect: "table 38-23",
+    },
+    Mistake {
+        name: "dac-fall-cut-short",
+        file: HW,
+        find: "const DAC_FALLS: u8 = 200;\n",
+        replace: "const DAC_FALLS: u8 = 190;\n",
+        stage: Stage::Simulator,
+        expect: "short of the 600 (150 µs)",
+    },
+    // Long enough for the output to get there, and right again by the end of the tick.
+    Mistake {
+        name: "dac-full-scale-for-a-moment",
+        file: HW,
+        find: "    write16(reg::DAC0_DATA, output.dac.min(DAC_MAX) << DAC_SHIFT);\n",
+        replace: "    write16(reg::DAC0_DATA, DAC_MAX << DAC_SHIFT);\n    spin(255);\n    \
+                  write16(reg::DAC0_DATA, output.dac.min(DAC_MAX) << DAC_SHIFT);\n",
+        stage: Stage::Simulator,
+        expect: "sets DAC0 to 1023 with",
+    },
+    Mistake {
+        name: "every-path-on-for-a-moment",
+        file: HW,
+        find: "        out!(reg::VPORTA_OUT, paths);\n",
+        replace: "        out!(reg::VPORTA_OUT, PATHS);\n        spin(255);\n        \
+                  out!(reg::VPORTA_OUT, paths);\n",
+        stage: Stage::Simulator,
+        expect: "leaves the power paths at 0xe0 partway through a pass",
     },
     Mistake {
         name: "pc1-pull-up",
@@ -441,7 +466,7 @@ const MISTAKES: &[Mistake] = &[
         find: "        Channel::Ground => (regs::VREF_REFSEL_1V024, regs::ADC_MUXPOS_GND),\n",
         replace: "        Channel::Ground => (regs::VREF_REFSEL_1V024, regs::ADC_MUXPOS_VDDDIV10),\n",
         stage: Stage::Simulator,
-        expect: "but the library says",
+        expect: "partway through a pass, which is neither the last output",
     },
     Mistake {
         name: "aux-retried-after-a-nack",

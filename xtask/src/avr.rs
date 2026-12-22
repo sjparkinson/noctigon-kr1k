@@ -745,6 +745,11 @@ pub(crate) const fn is_call(w: u16) -> bool {
     w & 0xFE0E == 0x940E
 }
 
+/// `brbs` and `brbc`, which every conditional branch is one of.
+pub(crate) const fn is_branch(w: u16) -> bool {
+    w & 0xF800 == 0xF000
+}
+
 fn unknown(w: u16) -> String {
     format!("opcode {w:#06x}, which the simulator doesn't decode")
 }
