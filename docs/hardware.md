@@ -46,6 +46,7 @@ To turn on, the stock firmware raises PC1, waits 8 ms, writes the DAC and its re
 - The stock firmware switches the reference between 1.024 V and 2.5 V from level to level. Confirmed from source.
 - The references are ±4 %, and are only specified with VDD at 2.5 V or more (2.7 V for the 2.5 V one), which a nearly flat cell approaches (table 38-18).
 - The DAC's output range is 0.1 V to VDD − 0.1 V and it sinks 0.001 mA (table 38-23), so "DAC at zero" is only as low as the board pulls it. Settling is about 7 µs for a rising full-scale step into 50 pF. No figure is given for a falling one, which that sink current alone would take over 100 µs to make.
+- Some ramp levels, mostly the first ones after a change of path, ask the DAC for less than its specified 0.1 V, down to about 20 mV (`ramp`). How well it follows its code down there is unmeasured.
 - In power-down the DAC is off (§34.3.3). What PD6 floats to then is unknown.
 - Each path routes current through a different sense resistor. How the three combine, and what a path left on with the boost off does, is unmeasured.
 
@@ -55,7 +56,7 @@ The stock firmware's level tables stay out of this repo.
 
 VDD is the cell, through a P-channel FET for reverse polarity (the stock firmware's comment). There's no regulator, so the MCU sees every sag and browns out with the cell. VDD's floor is 1.8 V and POR releases at about 1.6 V (table 38-4). With the BOD off, nothing resets the chip on the way down.
 
-The battery reading is the ADC's `VDDDIV10` input against 1.024 V (§33.5.7). The stock firmware calibrates it with a slope of 1014. Nobody has checked that against a meter on this torch.
+The battery reading is the ADC's `VDDDIV10` input against 1.024 V (§33.5.7). The ADC's reference is only specified from 1.8 V up (table 38-24), so the accuracy figures there don't cover this reading. The stock firmware calibrates it with a slope of 1014. Nobody has checked that against a meter on this torch.
 
 The stock firmware's low-voltage threshold for this build is likely its default of 2.90 V.
 
@@ -94,7 +95,7 @@ An AVR32DD20, from `vendor/AVR32DD20.atdf`. 32 KB of flash mapped into data spac
 
 Its NVM controller writes flash a word at a time with no page buffer, and UPDI addresses it with 24-bit addresses, flash at 0x800000 (pymcuprog's NVM version P:2).
 
-Errata DS80001026D §2.2.3 applies to every silicon revision so far. A store to an address of 64 or more, followed straight away by a store under 64 or to `SLPCTRL.CTRLA`, loses the second one. How avrdude's revision 1.2 maps onto the errata's A1 to A3 isn't stated, so every erratum is treated as live.
+Errata DS80001026D §2.2.3 applies to every silicon revision so far. A store to an address of 64 or more, followed straight away by a store under 64 or to `SLPCTRL.CTRLA`, loses the second one. A major revision of 1 is A (§9.3.2.1), so avrdude's 1.2 is likely the errata's A2, if it prints major then minor, which is unconfirmed. Every erratum is treated as live.
 
 ### Fuses
 

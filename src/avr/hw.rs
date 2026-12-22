@@ -198,8 +198,9 @@ pub fn init() {
 }
 
 /// Waits for any write still syncing (section 26.13.12), and for this one,
-/// since the datasheet doesn't say it finishes in power-down. The first
-/// period after a change is anything up to a whole one (section 26.5.2.2).
+/// since the datasheet doesn't say it finishes in power-down. The first period
+/// after enabling is anything up to a whole one (section 26.5.2.2), and after
+/// a change it isn't stated.
 pub fn set_pit(pit: Pit) {
     synced(reg::RTC_PITSTATUS, regs::RTC_CTRLBUSY);
     write(reg::RTC_PITCTRLA, pit_setting(pit));
@@ -442,9 +443,10 @@ pub fn take_reset_flags() -> u8 {
     flags
 }
 
-/// Stalls the CPU for about 12 ms (section 30.3.2). STATUS.OK reads 1 until
-/// the scan starts three cycles after ENABLE (section 30.3.1), hence the
-/// `nop`s, plus one since the datasheet doesn't say where the three count from.
+/// Stalls the CPU for about 12 ms (section 30.3.2). STATUS.OK reads 1 before a
+/// scan (section 30.5.3), which starts three cycles after ENABLE (section
+/// 30.3.1), hence the `nop`s, plus one since the datasheet doesn't say where
+/// the three count from.
 pub fn flash_ok() -> bool {
     write(reg::CRCSCAN_CTRLB, regs::CRCSCAN_SRC_FLASH);
     write(reg::CRCSCAN_CTRLA, regs::CRCSCAN_ENABLE);
@@ -499,8 +501,8 @@ enum Sent {
     TimedOut,
 }
 
-/// A STOP after a NACK, while the host still owns the bus (section
-/// 29.3.2.2.3), and none after lost arbitration, a bus error or a timeout.
+/// A STOP after a NACK, while the host still owns the bus (sections 29.3.2.2.3
+/// and 29.3.2.2.4), and none after lost arbitration, a bus error or a timeout.
 fn twi_transfer(transfer: &aw2016::Write, polls: &mut u16) -> bool {
     write(reg::TWI0_MADDR, aw2016::ADDRESS << 1);
     let mut sent = twi_wait(polls);

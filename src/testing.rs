@@ -543,7 +543,7 @@ impl Deref for Rig {
 }
 
 /// When the PIT's first period after a change of period ends. DS40002413B
-/// §26.5.2.2 only bounds it at a whole period, so the simulator runs all three.
+/// §26.5.2.2 only covers enabling the PIT, so the simulator runs all three.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PitPhase {
     #[default]
