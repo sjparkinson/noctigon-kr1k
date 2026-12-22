@@ -25,6 +25,7 @@ const EM_AVR: u16 = 83;
 pub struct Elf {
     entry: u32,
     segments: Vec<Segment>,
+    left_out: Vec<u32>,
     sections: Vec<Section>,
     symbols: Vec<(String, u32)>,
     image: Vec<u8>,
@@ -63,14 +64,20 @@ impl Elf {
 
         let (phoff, phentsize, phnum) = (r.u32(28)?, r.u16(42)?, r.u16(44)?);
         let mut segments = Vec::new();
+        let mut left_out = Vec::new();
         for i in 0..phnum {
             let ph = r.at(phoff)?.entry(phentsize, i.into())?;
             let (kind, offset, vaddr, paddr, filesz) =
                 (ph.u32(0)?, ph.u32(4)?, ph.u32(8)?, ph.u32(12)?, ph.u32(16)?);
-            if kind == PT_LOAD && filesz > 0 && paddr < DATA_SPACE {
-                let data = r.slice(offset, filesz)?.to_vec();
-                segments.push(Segment { vaddr, paddr, data });
+            if kind != PT_LOAD || filesz == 0 {
+                continue;
             }
+            if paddr >= DATA_SPACE {
+                left_out.push(paddr);
+                continue;
+            }
+            let data = r.slice(offset, filesz)?.to_vec();
+            segments.push(Segment { vaddr, paddr, data });
         }
 
         let (shoff, shentsize, shnum, shstrndx) = (r.u32(32)?, r.u16(46)?, r.u16(48)?, r.u16(50)?);
@@ -105,6 +112,7 @@ impl Elf {
         Ok(Self {
             entry,
             segments,
+            left_out,
             sections,
             symbols,
             image,
@@ -129,6 +137,11 @@ impl Elf {
 
     pub fn segments(&self) -> &[Segment] {
         &self.segments
+    }
+
+    /// Load addresses of segments with bytes that aren't in the flash image.
+    pub fn left_out(&self) -> &[u32] {
+        &self.left_out
     }
 
     pub fn section(&self, name: &str) -> Option<Range<u32>> {
@@ -376,6 +389,7 @@ mod tests {
         ];
         let elf = Elf::parse(&sample_with(&extra)).unwrap();
         assert_eq!(elf.segments().len(), 2);
+        assert_eq!(elf.left_out(), [DATA_SPACE, RAM.start]);
         assert_eq!(
             elf.flash_image(),
             [0x0C, 0x94, 0x1F, 0x00, 0xFF, 0xFF, 0xAA, 0xBB]

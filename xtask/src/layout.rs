@@ -57,6 +57,9 @@ pub(crate) fn no_panics<'a>(symbols: impl IntoIterator<Item = &'a str>) -> Resul
 }
 
 pub fn memory(elf: &Elf) -> Result<(), String> {
+    all_in_flash(elf.left_out())?;
+    apart(elf.segments())?;
+
     let symbol = |name| elf.require(name);
     let reset = symbol("__reset")?;
     if elf.entry() != reset {
@@ -83,6 +86,28 @@ pub fn memory(elf: &Elf) -> Result<(), String> {
     };
     ram(&ram_layout, elf.segments())?;
     mapped(elf.segments())
+}
+
+fn all_in_flash(left_out: &[u32]) -> Result<(), String> {
+    left_out.first().map_or(Ok(()), |paddr| {
+        Err(format!(
+            "a segment loads at {paddr:#08x}, which is data space rather than flash, so its \
+             bytes would be left out of the image"
+        ))
+    })
+}
+
+fn apart(segments: &[Segment]) -> Result<(), String> {
+    let mut loads: Vec<_> = segments.iter().map(|s| (s.paddr, s.data.len())).collect();
+    loads.sort_unstable();
+    for (&(first, len), &(second, _)) in loads.iter().zip(loads.iter().skip(1)) {
+        if usize::try_from(second.abs_diff(first)).is_ok_and(|between| between < len) {
+            return Err(format!(
+                "the segments at flash {first:#06x} ({len} bytes) and {second:#06x} overlap"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn vectors(image: &[u8], reset: u32, unhandled: u32, halt: u32) -> Result<(), String> {
@@ -418,6 +443,27 @@ mod tests {
             vaddr,
             paddr,
             data: vec![0; len],
+        }
+    }
+
+    #[test]
+    fn rejects_a_segment_loaded_into_data_space() {
+        assert_eq!(all_in_flash(&[]), Ok(()));
+        let err = all_in_flash(&[DATA_SPACE + MAPPED_FLASH + 0x2000]).unwrap_err();
+        assert!(err.contains("0x80a000"), "{err}");
+    }
+
+    #[test]
+    fn rejects_segments_that_overlap_in_flash_in_either_order() {
+        let text = || segment(0, 0, 0x100);
+        for touching in [0x100, 0x200] {
+            let segs = [segment(0x80_8000 + touching, touching, 4), text()];
+            assert_eq!(apart(&segs), Ok(()), "{touching:#x}");
+        }
+        for inside in [0, 0x80, 0xFF] {
+            let segs = [segment(0x80_8000 + inside, inside, 4), text()];
+            let err = apart(&segs).unwrap_err();
+            assert!(err.contains("overlap"), "{inside:#x}: {err}");
         }
     }
 
