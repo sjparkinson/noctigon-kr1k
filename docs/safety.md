@@ -108,7 +108,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Hazard.** The AW2016 is likely on the cell rail, so it and the aux drain a stored cell.
 
-**Cover.** `aw2016::Aw2016` puts the chip in standby whenever the aux are off, and `torch::Torch` puts out off's dim blue under `torch::AUX_DARK_BELOW`.
+**Cover.** `aw2016::Aw2016` puts the chip in standby whenever the aux are off, with CHGDIS set so CHRG can't wake it from there, and `torch::Torch` puts out off's dim blue under `torch::AUX_DARK_BELOW`.
 
 **Unproven.** Seen, as dim blue when off, bright red in lockout and dark while lit. Tail current is unmeasured, and the low-cell cut-off hasn't been seen to act.
 

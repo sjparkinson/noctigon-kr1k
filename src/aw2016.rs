@@ -91,6 +91,13 @@ pub const FROM_UNKNOWN: Update = &[Write {
     data: &[RESET],
 }];
 
+/// The reset clears `CHGDIS`. A step of its own, since the datasheet gives no
+/// wait after a reset.
+pub const AFTER_RESET: Update = &[Write {
+    register: GCR1,
+    data: &[CHGDIS],
+}];
+
 const fn put(array: [u8; 3], channel: u8, value: u8) -> [u8; 3] {
     let [a, b, c] = array;
     match channel {
@@ -167,6 +174,8 @@ pub const fn show(colour: Aux) -> Update {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Unknown,
+    /// In standby, with `CHGDIS` clear.
+    Reset,
     Standby,
     Awake,
     Showing(Aux),
@@ -203,9 +212,10 @@ impl Aw2016 {
             (State::Failed(gave_up), _) if gave_up == want => return None,
             (State::Showing(shown), _) if shown == want => return None,
             (State::Standby, Aux::Off) => return None,
-            (State::Unknown | State::Failed(_), _) => (FROM_UNKNOWN, State::Standby),
+            (State::Unknown | State::Failed(_), _) => (FROM_UNKNOWN, State::Reset),
+            (State::Reset, Aux::Off) => (AFTER_RESET, State::Standby),
             (State::Awake | State::Showing(_), Aux::Off) => (STANDBY, State::Standby),
-            (State::Standby, _) => (WAKE, State::Awake),
+            (State::Reset | State::Standby, _) => (WAKE, State::Awake),
             (State::Awake | State::Showing(_), colour) => (show(colour), State::Showing(colour)),
         };
         self.state = next;
@@ -219,7 +229,7 @@ impl Aw2016 {
         match self.state {
             State::Standby => matches!(want, Aux::Off),
             State::Showing(colour) | State::Failed(colour) => colour == want,
-            State::Unknown | State::Awake => false,
+            State::Unknown | State::Reset | State::Awake => false,
         }
     }
 
@@ -235,7 +245,7 @@ impl Aw2016 {
         match self.state {
             State::Standby => Some(Aux::Off),
             State::Showing(colour) => Some(colour),
-            State::Unknown | State::Awake | State::Failed(_) => None,
+            State::Unknown | State::Reset | State::Awake | State::Failed(_) => None,
         }
     }
 }
@@ -315,7 +325,7 @@ mod tests {
         let colours = COLOURS
             .into_iter()
             .flat_map(|colour| [State::Showing(colour), State::Failed(colour)]);
-        let states = [State::Unknown, State::Standby, State::Awake]
+        let states = [State::Unknown, State::Reset, State::Standby, State::Awake]
             .into_iter()
             .chain(colours);
         for state in states {
@@ -395,12 +405,14 @@ mod tests {
     fn off_is_standby_and_sends_nothing_once_its_there() {
         let mut aw = Aw2016::new();
         let mut chip = Chip::new();
+        assert_eq!(aw.step(Aux::Off), Some(FROM_UNKNOWN));
+        chip.send(FROM_UNKNOWN);
         assert_eq!(settle(&mut aw, &mut chip, Aux::Off), 1);
-        assert!(!chip.awake());
+        assert_eq!(chip.regs[usize::from(GCR1)], CHGDIS, "deaf to CHRG");
         settle(&mut aw, &mut chip, Aux::Red);
         assert_eq!(aw.step(Aux::Off), Some(STANDBY));
         chip.send(STANDBY);
-        assert!(!chip.awake(), "standby");
+        assert_eq!(chip.regs[usize::from(GCR1)], CHGDIS, "standby");
         assert_eq!(chip.regs[usize::from(LCTR)], 0, "every output off");
         assert_eq!(aw.step(Aux::Off), None);
     }
@@ -456,6 +468,7 @@ mod tests {
         }
         assert_eq!(aw.shown(), None);
         assert_eq!(aw.step(Aux::Off), Some(FROM_UNKNOWN));
+        assert_eq!(aw.step(Aux::Off), Some(AFTER_RESET));
         assert_eq!(aw.step(Aux::Off), None);
         aw.step(Aux::Red);
         aw.failed();
@@ -465,7 +478,7 @@ mod tests {
 
     #[test]
     fn standby_and_reset_are_the_only_writes_a_chip_in_standby_gets() {
-        for update in [WAKE, FROM_UNKNOWN] {
+        for update in [WAKE, FROM_UNKNOWN, AFTER_RESET] {
             for write in update {
                 assert!(write.register == RSTR || write.register == GCR1);
                 assert_eq!(write.data.len(), 1);
@@ -479,7 +492,7 @@ mod tests {
     fn every_transfer_stays_inside_the_registers_the_datasheet_lists() {
         let listed = |at: usize| matches!(at, 0x00 | 0x01 | 0x04 | 0x30..=0x36);
         for colour in COLOURS {
-            for update in [show(colour), WAKE, STANDBY, FROM_UNKNOWN] {
+            for update in [show(colour), WAKE, STANDBY, FROM_UNKNOWN, AFTER_RESET] {
                 for write in update {
                     for offset in 0..write.data.len() {
                         let at = usize::from(write.register) + offset;
