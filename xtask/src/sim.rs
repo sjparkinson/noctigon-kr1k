@@ -45,10 +45,10 @@ use kr1k::regs::{
     self, ADC_ENABLE, ADC_INITDLY, ADC_MUXPOS_GND, ADC_MUXPOS_TEMPSENSE, ADC_MUXPOS_VDDDIV10,
     ADC_PRESC, ADC_RESRDY, ADC_RESSEL_12BIT, ADC_SAMPDLY, ADC_SAMPLEN, ADC_SAMPNUM,
     ADC_SAMPNUM_ACC4, ADC_STCONV, CRCSCAN_BUSY, CRCSCAN_ENABLE, CRCSCAN_OK, CRCSCAN_SRC_FLASH,
-    DAC_ENABLE, DAC_OUTEN, MVIO_VDDIO2S, PORT_INVEN, PORT_ISC, PORT_PULLUPEN, RSTCTRL_PORF,
-    RTC_CTRLBUSY, RTC_PI, RTC_PITEN, SLPCTRL_SEN, TCB_CAPT, TCB_ENABLE, VREF_REFSEL_1V024,
-    VREF_REFSEL_2V048, VREF_REFSEL_2V500, WDT_LOCK, WDT_PERIOD, WDT_SYNCBUSY, WDT_WINDOW,
-    addr as reg,
+    DAC_ENABLE, DAC_OUTEN, MVIO_VDDIO2IF, MVIO_VDDIO2S, PORT_INVEN, PORT_ISC, PORT_PULLUPEN,
+    RSTCTRL_PORF, RTC_CTRLBUSY, RTC_PI, RTC_PITEN, SLPCTRL_SEN, TCB_CAPT, TCB_ENABLE,
+    VREF_REFSEL_1V024, VREF_REFSEL_2V048, VREF_REFSEL_2V500, WDT_LOCK, WDT_PERIOD, WDT_SYNCBUSY,
+    WDT_WINDOW, addr as reg,
 };
 
 const CCP_IOREG: u8 = regs::CPU_CCP_IOREG;
@@ -250,7 +250,7 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
         (switch_stuck, "with the switch stuck down"),
         (vddio2_missing, "with VDDIO2 missing"),
     ];
-    let late_faults: [(FaultCheck, &str); 9] = [
+    let late_faults: [(FaultCheck, &str); 10] = [
         (cell_collapses, "with a collapsing cell"),
         (
             |sim, report| bad_bus(sim, Fault::Absent, report),
@@ -265,6 +265,7 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
             "with SCL held low",
         ),
         (vddio2_drops, "with VDDIO2 going while lit"),
+        (vddio2_dips, "with VDDIO2 dipping for less than a tick"),
         (
             |sim, report| resting(sim, PitPhase::Aligned, report),
             "resting, the PIT aligned",
@@ -588,8 +589,31 @@ fn vddio2_missing(mut sim: Sim, report: &mut Report) -> Result<(), String> {
     Ok(())
 }
 
-/// Dips shorter than a tick aren't run, since a firmware that looks once a
-/// pass can miss one whole and `Chip::vddio2_moved` would refuse what follows.
+/// One dip with the light off, which changes nothing, then one with it on.
+fn vddio2_dips(mut sim: Sim, report: &mut Report) -> Result<(), String> {
+    sim.chip.brief_vddio2 = true;
+    let samples = script(
+        "wait:1s vddio2:lost wait:16ms vddio2:back 1C 1H:3s vddio2:lost wait:16ms vddio2:back \
+         wait:1s 1C wait:1s",
+    )?;
+    let mut levels = Vec::new();
+    let end = in_step_with(&mut sim, samples, report, |_, rig| levels.push(rig.level()))?;
+    if !sim.chip.lost_lit {
+        return Err("VDDIO2 never dipped with the light on, so this checked nothing".into());
+    }
+    ends_off(end)?;
+    if !levels.contains(&CEILING) {
+        return Err("a dip with the light off kept it from reaching the top after".into());
+    }
+    if sim.chip.pc1_rises != 1 {
+        return Err(format!(
+            "PC1 rose {} times, not just the once before VDDIO2 dipped",
+            sim.chip.pc1_rises
+        ));
+    }
+    Ok(())
+}
+
 fn vddio2_drops(mut sim: Sim, report: &mut Report) -> Result<(), String> {
     sim.chip.late_vddio2 = true;
     let samples = script("1C 1H:3s vddio2:lost wait:1s 1C 1H vddio2:back wait:1s 1C wait:1s")?;
@@ -846,7 +870,7 @@ fn in_step_with(
         sim.chip.enter(World::from(sample.scene)).map_err(at)?;
         // Not the scene's with single-supply fuses or VDDIO2 going mid-pass.
         let scene = Scene {
-            vddio2: sim.chip.vddio2_ok(),
+            vddio2: sim.chip.vddio2_held(),
             ..sample.scene
         };
         let (power_downs, reads, feeds, late_edges) = (
@@ -1595,7 +1619,7 @@ impl Boot {
         match a {
             reg::RSTCTRL_RSTFR => first(&mut self.flags_cleared),
             reg::CRCSCAN_CTRLA => first(&mut self.flash_checked),
-            reg::CRCSCAN_CTRLB | reg::VPORTC_OUT | reg::VPORTC_DIR => {}
+            reg::CRCSCAN_CTRLB | reg::VPORTC_OUT | reg::VPORTC_DIR | reg::MVIO_INTFLAGS => {}
             _ => first(&mut self.set_up),
         }
         if a == reg::RTC_PITCTRLA && value & RTC_PITEN != 0 {
@@ -1816,6 +1840,10 @@ struct Chip {
     tick_taken_at: u64,
     late_vddio2: bool,
     vddio2_going: bool,
+    /// MVIO.INTFLAGS.VDDIO2IF. Up from power-on, which is likely and not stated.
+    vddio2_flag: bool,
+    /// Has a scene's loss of VDDIO2 be over before the firmware looks.
+    brief_vddio2: bool,
     enabled: u64,
     forced: Option<u8>,
     in_handler: bool,
@@ -1876,6 +1904,8 @@ impl Chip {
             tick_taken_at: 0,
             late_vddio2: false,
             vddio2_going: false,
+            vddio2_flag: true,
+            brief_vddio2: false,
             enabled: 0,
             forced: None,
             in_handler: false,
@@ -1973,7 +2003,43 @@ impl Chip {
             world.scene.vddio2 = true;
             self.vddio2_going = true;
         }
+        if self.brief_vddio2 && !world.vddio2s() {
+            world.scene.vddio2 = true;
+            self.dip_vddio2();
+        }
         self.set_world(world)
+    }
+
+    /// Gone and back between two instructions. PC1 comes back high if it was,
+    /// which `dark_without_vddio2` has the next pass put right.
+    fn dip_vddio2(&mut self) {
+        self.vddio2_flag = true;
+        self.vddio2_lost_at = Some(self.now);
+        self.lost_lit |= self.enabled_high() && self.dac.code != 0;
+    }
+
+    /// As the firmware counts it: a dip only matters with PC1 high.
+    fn vddio2_held(&self) -> bool {
+        let dipped = self.vddio2_flags() != 0 && self.enabled_high();
+        self.vddio2_ok() && !dipped
+    }
+
+    fn vddio2_flags(&self) -> u8 {
+        if self.vddio2_flag && !self.world.single_supply() {
+            MVIO_VDDIO2IF
+        } else {
+            0
+        }
+    }
+
+    /// §19.5.2
+    fn write_vddio2_flags(&mut self, value: u8) {
+        if value & MVIO_VDDIO2IF != 0 {
+            self.vddio2_flag = false;
+            if self.vddio2_ok() {
+                self.vddio2_lost_at = None;
+            }
+        }
     }
 
     /// A firmware that looked more than once a pass would see this sooner
@@ -1991,6 +2057,7 @@ impl Chip {
     /// unknown.
     fn vddio2_moved(&mut self, was: bool) -> Result<(), String> {
         let ok = self.vddio2_ok();
+        self.vddio2_flag |= ok != was;
         if was && !ok {
             self.vddio2_lost_at = Some(self.now);
             self.lost_lit = self.enabled_high() && self.dac.code != 0;
@@ -2019,9 +2086,9 @@ impl Chip {
         }
         Err(format!(
             "sleeps with PC1 {} in PORTC, DAC0 at {}, VREF.DAC0REF {:#04x} and the paths \
-             {:#04x}, at the end of a pass that began with MVIO.STATUS.VDDIO2S clear: PC1 is \
-             tri-stated without VDDIO2 (section 19.3.2.1), so the light goes off in that pass, \
-             DAC0 to 0 and the paths low",
+             {:#04x}, at the end of a pass that began with MVIO.STATUS.VDDIO2S clear or \
+             MVIO.INTFLAGS.VDDIO2IF set: PC1 is tri-stated without VDDIO2 (section 19.3.2.1), \
+             so the light goes off in that pass, DAC0 to 0 and the paths low",
             if self.enabled_high() { "set" } else { "clear" },
             self.dac.code,
             self.dac_reference(),
@@ -3331,6 +3398,7 @@ impl Bus for Chip {
                 self.vddio2_goes()?;
                 Ok(status)
             }
+            reg::MVIO_INTFLAGS => Ok(self.vddio2_flags()),
             reg::RTC_PITSTATUS => {
                 let busy = self.pit_busy > 0;
                 self.pit_busy = self.pit_busy.saturating_sub(1);
@@ -3407,6 +3475,7 @@ impl Bus for Chip {
             reg::VPORTC_DIR | reg::VPORTC_OUT => self.write_portc(a, value)?,
             reg::VPORTD_DIR | reg::VPORTD_OUT => self.write_portd(a, value)?,
             reg::VPORTD_INTFLAGS => self.portd_flags &= !value,
+            reg::MVIO_INTFLAGS => self.write_vddio2_flags(value),
             _ if portf(a) => {
                 return Err(format!(
                     "writes {value:#04x} to {}: PORTF is the reset pin and UPDI, which the \
@@ -3916,6 +3985,40 @@ mod tests {
         chip.set_world(single_supply(World::NORMAL)).unwrap();
         chip.set_vddio2(false).unwrap();
         assert_eq!(read(&mut chip), Ok(MVIO_VDDIO2S));
+        assert_eq!(chip.vddio2_lost_at, None);
+    }
+
+    #[test]
+    fn vddio2if_is_up_from_power_on_and_after_a_change_until_a_1_clears_it() {
+        let mut chip = Chip::new(Vec::new());
+        let read = |chip: &mut Chip| peek(chip, reg::MVIO_INTFLAGS);
+        assert_eq!(read(&mut chip), Ok(MVIO_VDDIO2IF));
+        poke(&mut chip, reg::MVIO_INTFLAGS, 0).unwrap();
+        assert_eq!(read(&mut chip), Ok(MVIO_VDDIO2IF));
+        for there in [false, true] {
+            poke(&mut chip, reg::MVIO_INTFLAGS, MVIO_VDDIO2IF).unwrap();
+            assert_eq!(read(&mut chip), Ok(0));
+            chip.set_vddio2(there).unwrap();
+            assert_eq!(read(&mut chip), Ok(MVIO_VDDIO2IF));
+        }
+        chip.set_world(single_supply(World::NORMAL)).unwrap();
+        assert_eq!(read(&mut chip), Ok(0));
+    }
+
+    #[test]
+    fn a_pass_after_a_dip_while_lit_cant_sleep_with_the_light_on() {
+        let mut chip = lit_and_idling();
+        poke(&mut chip, reg::MVIO_INTFLAGS, MVIO_VDDIO2IF).unwrap();
+        assert!(chip.vddio2_held());
+        chip.dip_vddio2();
+        assert!(chip.vddio2_ok() && !chip.vddio2_held());
+        take_tick(&mut chip);
+        let err = chip.sleep().unwrap_err();
+        assert!(err.contains("MVIO.INTFLAGS.VDDIO2IF set"), "{err}");
+        turn_off(&mut chip);
+        assert!(chip.vddio2_held(), "nothing to hold with PC1 low");
+        assert_eq!(chip.sleep(), Ok(true));
+        poke(&mut chip, reg::MVIO_INTFLAGS, MVIO_VDDIO2IF).unwrap();
         assert_eq!(chip.vddio2_lost_at, None);
     }
 

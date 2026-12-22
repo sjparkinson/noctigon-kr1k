@@ -258,6 +258,23 @@ const MISTAKES: &[Mistake] = &[
         expect: "began with MVIO.STATUS.VDDIO2S clear",
     },
     Mistake {
+        name: "vddio2-dip-missed",
+        file: HW,
+        find: "& regs::MVIO_VDDIO2S != 0 && !dipped\n",
+        replace: "& regs::MVIO_VDDIO2S != 0 && (!dipped || true)\n",
+        stage: Stage::Simulator,
+        expect: "with VDDIO2 dipping for less than a tick: tick",
+    },
+    // Power-up likely sets the flag, and left up it puts out every light at once.
+    Mistake {
+        name: "vddio2-flag-never-cleared",
+        file: HW,
+        find: "        write(reg::MVIO_INTFLAGS, regs::MVIO_VDDIO2IF);\n",
+        replace: "",
+        stage: Stage::Simulator,
+        expect: "a click from off left PC1 low",
+    },
+    Mistake {
         name: "watchdog-never-fed",
         file: MAIN,
         find: "            hw::feed_watchdog();\n",

@@ -12,9 +12,9 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Hazard.** PC1, the boost and amplifier enable, floats from reset until firmware drives it (DS40002413B §18.3.1) and whenever VDDIO2 is missing (§19.3.2.1).
 
-**Cover.** `main` calls `hw::hold_enable_low` first. `hw::set_output` raises PC1 only with DAC0 at 0 and the paths low, through `out`, which the errata spare (DS80001026D §2.2.3). VDDIO2 missing (`hw::vddio2_ok`) is a fault that puts the light out that tick.
+**Cover.** `main` calls `hw::hold_enable_low` first. `hw::set_output` raises PC1 only with DAC0 at 0 and the paths low, through `out`, which the errata spare (DS80001026D §2.2.3). VDDIO2 missing (`hw::vddio2_ok`) is a fault that puts the light out that tick. So is a dip that's over before the next pass, which `MVIO.INTFLAGS` keeps (§19.5.2), but only with the light on, since PC1 comes back low otherwise.
 
-**Unproven.** Seen, as no flash when the cell goes in. The VDDIO2 fault is simulator only. Measured once, VDDIO2 within 0.07 V of VDD on programmer power, so very likely tied, unconfirmed ([hardware.md](hardware.md)). What holds the enable low through reset, and which on and off order is safest, are unknown.
+**Unproven.** Seen, as no flash when the cell goes in. The VDDIO2 fault is simulator only. After a dip PC1 comes back high on its own, with DAC0 and the paths as they were, for up to a tick before the light goes out. Whether VDDIO2 ever dips as the boost converter starts or pulls hard is unmeasured, and one that does keeps the light off until the cell comes out. Measured once, VDDIO2 within 0.07 V of VDD on programmer power, so very likely tied, unconfirmed ([hardware.md](hardware.md)). What holds the enable low through reset, and which on and off order is safest, are unknown.
 
 ### H2. A current setpoint that's wrong or left behind
 
