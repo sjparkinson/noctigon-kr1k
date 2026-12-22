@@ -146,6 +146,9 @@ const MAX_BLOCK: usize = 256;
 /// As avrdude allows to reach programming mode. SUT is 64 ms at most (ATDF).
 const PROGMODE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// The longest erase or write is 11.7 ms (DS table 38-8).
+const NVM_TIMEOUT: Duration = Duration::from_secs(1);
+
 const ADDRESS_END: u32 = 1 << 24;
 
 /// A unique ID by DS §8.6.2.3, unconfirmed across chips.
@@ -448,7 +451,8 @@ impl<W: Wire> Programmer<W> {
 
     /// STATUS.ERROR is bits 6:4 (DS §11.5.3), where pymcuprog masks 0x30.
     fn wait_nvm(&mut self) -> Result<()> {
-        for _ in 0..10_000 {
+        let start = self.wire.now();
+        loop {
             let status = self.lds(map::NVMCTRL_STATUS)?;
             if status & NVM_ERROR != 0 {
                 return Err(nvm_error(status));
@@ -456,8 +460,10 @@ impl<W: Wire> Programmer<W> {
             if status & (NVM_FBUSY | NVM_EEBUSY) == 0 {
                 return Ok(());
             }
+            if self.wire.now().duration_since(start) >= NVM_TIMEOUT {
+                return Err("timed out waiting for the NVM controller".into());
+            }
         }
-        Err("timed out waiting for the NVM controller".into())
     }
 
     fn nvm_command(&mut self, command: u8) -> Result<()> {
@@ -1469,22 +1475,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_chip_that_never_stops_being_busy_times_out_with_an_error() {
-        let mut dd = with_contents(Dd20::new());
-        dd.chip_erase_time = Duration::MAX;
-        dd.round_trip = Duration::from_micros(100);
-        let mut p = Programmer::connect_for_programming(dd).unwrap();
-        let before = p.wire.elapsed;
-        let err = p.erase_and_write_flash(&[0x12; 200]).unwrap_err();
-        assert_eq!(err, "timed out waiting for the NVM controller");
-        let waited = p.wire.elapsed.checked_sub(before).unwrap();
-        assert!(waited >= Duration::from_secs(1), "gave up after {waited:?}");
+    fn a_chip_that_never_stops_being_busy_times_out_on_the_clock_with_an_error() {
+        for round_trip in [Duration::from_micros(100), Duration::from_millis(16)] {
+            let mut dd = with_contents(Dd20::new());
+            dd.chip_erase_time = Duration::MAX;
+            dd.round_trip = round_trip;
+            let mut p = Programmer::connect_for_programming(dd).unwrap();
+            let before = p.wire.elapsed;
+            let err = p.erase_and_write_flash(&[0x12; 200]).unwrap_err();
+            assert_eq!(err, "timed out waiting for the NVM controller");
+            let waited = p.wire.elapsed.checked_sub(before).unwrap();
+            assert!(
+                (NVM_TIMEOUT..NVM_TIMEOUT + Duration::from_millis(200)).contains(&waited),
+                "{round_trip:?} a round trip: gave up after {waited:?}"
+            );
 
-        let dd = p.leave().unwrap();
-        assert_eq!(dd.page_erases + dd.word_writes, 0);
-        assert_eq!(dd.lost_while_busy, 0);
-        assert_eq!(dd.collisions, 0);
-        assert!(dd.updi_disabled, "UPDI was left on");
+            let dd = p.leave().unwrap();
+            assert_eq!(dd.page_erases + dd.word_writes, 0);
+            assert_eq!(dd.lost_while_busy, 0);
+            assert_eq!(dd.collisions, 0);
+            assert!(dd.updi_disabled, "UPDI was left on");
+        }
     }
 
     #[test]
