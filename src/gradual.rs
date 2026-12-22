@@ -145,6 +145,13 @@ impl Ceiling {
         self.target = target;
     }
 
+    /// Keeps the ceiling at `max` or under for now, and leaves the target
+    /// it's heading for alone.
+    pub const fn hold(&mut self, max: u8) {
+        self.level.cap(max);
+        self.level.waited = 0;
+    }
+
     pub fn raise(&mut self) {
         self.target = self.target.saturating_add(1).min(CEILING);
     }

@@ -113,6 +113,21 @@ pub const EXAMPLES: &[Example] = &[
         "1C cell:2.95V wait:12s 2H cell:3.80V wait:301s 1C",
         Off,
     ),
+    ex(
+        "A cell that sags under 3.00 V holds a ramp back",
+        "1C cell:2.95V 1H:3s",
+        Level(52),
+    ),
+    ex(
+        "A cell that sags under 2.90 V pulls the light down",
+        "1C 1H:3s cell:2.85V wait:500ms",
+        Level(131),
+    ),
+    ex(
+        "A cell that sags, then recovers",
+        "1C 1H:3s cell:2.85V wait:500ms cell:3.80V wait:10s",
+        Level(150),
+    ),
     ex("Flat cell", "1C cell:2.85V wait:10s", Off),
     ex("Flat cell, 1C again", "1C cell:2.85V wait:10s 1C", Off),
     ex("Flat cell, 1H", "1C cell:2.85V wait:10s 1H", Off),

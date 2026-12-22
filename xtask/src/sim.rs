@@ -502,7 +502,9 @@ fn cell_collapses(mut sim: Sim, report: &mut Report) -> Result<(), String> {
                 "PC1 is still high {lit} ticks on; it has {COLLAPSE_TICKS}"
             )));
         }
-        if let Some(faded) = after.iter().take(lit).find(|tick| tick.1 != CEILING) {
+        // The first low reading takes a level off, and the second is the collapse.
+        let least = CEILING.saturating_sub(1);
+        if let Some(faded) = after.iter().take(lit).find(|tick| tick.1 < least) {
             return Err(at(format!(
                 "the light went to level {} on its way out, where a collapse is off at once",
                 faded.1
