@@ -388,27 +388,17 @@ impl<W: Wire> Programmer<W> {
         self.clear_command(erased)
     }
 
-    /// FLWR (DS §11.3.2.3.1) with ACKs off is safe only while a word write
-    /// (75 µs max, DS table 38-8) beats a word at 115,200 baud (208 µs).
+    /// FLWR (DS §11.3.2.3.1).
     fn write_flash_page(&mut self, page: u32, data: &[u8]) -> Result<()> {
         assert!(data.len() <= map::FLASH_PAGE, "a page at most");
         let mut words = data.to_vec();
         if words.len() % 2 == 1 {
             words.push(0xFF);
         }
-        let repeat = repeat(words.len() / 2)?;
 
         self.wait_nvm()?;
         self.nvm_command(NVM_FLASH_WRITE)?;
-        let written = self.st_ptr(page).and_then(|()| {
-            let mut frame = vec![SYNC, STCS | CS_CTRLA, CTRLA_IBDLY | CTRLA_RSD];
-            frame.extend(repeat);
-            frame.extend([SYNC, ST | PTR_INC | DATA_16]);
-            frame.extend(&words);
-            frame.extend([SYNC, STCS | CS_CTRLA, CTRLA_IBDLY]);
-            self.send(&frame)?;
-            self.wait_nvm()
-        });
+        let written = self.st_words(page, &words).and_then(|()| self.wait_nvm());
         self.clear_command(written)
     }
 
@@ -511,12 +501,28 @@ impl<W: Wire> Programmer<W> {
     }
 
     fn sts(&mut self, addr: impl Into<u32>, value: u8) -> Result<()> {
+        let addr = addr.into();
+        check_store(addr, 1)?;
         let mut frame = vec![SYNC, STS | ADDRESS_24 | DATA_8];
-        frame.extend(address(addr.into())?);
+        frame.extend(address(addr)?);
         self.send(&frame)?;
         self.ack()?;
         self.send(&[value])?;
         self.ack()
+    }
+
+    /// ACKs off is safe only while a word write (75 µs max, DS table 38-8)
+    /// beats a word at 115,200 baud (208 µs).
+    fn st_words(&mut self, addr: u32, words: &[u8]) -> Result<()> {
+        check_store(addr, words.len())?;
+        let repeat = repeat(words.len() / 2)?;
+        self.st_ptr(addr)?;
+        let mut frame = vec![SYNC, STCS | CS_CTRLA, CTRLA_IBDLY | CTRLA_RSD];
+        frame.extend(repeat);
+        frame.extend([SYNC, ST | PTR_INC | DATA_16]);
+        frame.extend(words);
+        frame.extend([SYNC, STCS | CS_CTRLA, CTRLA_IBDLY]);
+        self.send(&frame)
     }
 
     fn st_ptr(&mut self, addr: u32) -> Result<()> {
@@ -564,6 +570,29 @@ fn offset(addr: u32, by: usize) -> Result<u32> {
         .and_then(|by| addr.checked_add(by))
         .filter(|&at| at < ADDRESS_END)
         .ok_or_else(|| "address out of range".to_string())
+}
+
+/// Every store goes through here first, so nothing can write a fuse, a lock
+/// bit or the user row.
+fn check_store(addr: u32, len: usize) -> Result<()> {
+    let writable = [
+        (map::NVMCTRL_CTRLA.into(), 1),
+        (map::NVMCTRL_STATUS.into(), 1),
+        (map::EEPROM.into(), map::EEPROM_SIZE),
+        (map::UPDI_FLASH, map::FLASH_SIZE),
+    ];
+    let fits = |&(start, size): &(u32, usize)| {
+        addr.checked_sub(start)
+            .and_then(|into| usize::try_from(into).ok()?.checked_add(len))
+            .is_some_and(|end| end <= size)
+    };
+    if len > 0 && writable.iter().any(fits) {
+        return Ok(());
+    }
+    Err(format!(
+        "refused to write {len} bytes at 0x{addr:06X}, which isn't flash, EEPROM or a register \
+         that programming needs"
+    ))
 }
 
 fn repeat(count: usize) -> Result<Vec<u8>> {
@@ -1157,6 +1186,51 @@ pub(crate) mod tests {
         assert!(address(0x100_0000).is_err());
         assert_eq!(offset(map::UPDI_FLASH, 0x7FFF).unwrap(), 0x80_7FFF);
         assert!(offset(0xFF_FFFF, 1).is_err());
+    }
+
+    #[test]
+    fn nothing_but_flash_eeprom_and_two_nvmctrl_registers_can_be_stored_to() {
+        let spans = [
+            ("NVMCTRL.CTRLA", 0x1000, 1),
+            ("NVMCTRL.STATUS", 0x1002, 1),
+            ("EEPROM", 0x1400, 256),
+            ("flash", 0x80_0000, 0x8000),
+        ];
+        let writable = |addr: u32| {
+            spans
+                .iter()
+                .any(|&(_, start, size)| (start..start + size).contains(&addr))
+        };
+        for addr in (0..0x1_0000).chain(0x7F_FF00..0x80_8100) {
+            assert_eq!(check_store(addr, 1).is_ok(), writable(addr), "{addr:#08x}");
+        }
+        for (name, start, size) in spans {
+            let len = size as usize;
+            assert_eq!(check_store(start, len), Ok(()), "{name}");
+            assert!(check_store(start, len + 1).is_err(), "past {name}");
+            assert!(check_store(start - 1, len).is_err(), "before {name}");
+            assert!(check_store(start, 0).is_err(), "{name}, nothing");
+        }
+        assert!(check_store(u32::MAX, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn a_store_to_a_fuse_the_lock_bits_or_the_user_row_sends_nothing() {
+        let mut p = Programmer::connect_for_programming(Dd20::new()).unwrap();
+        let sent = p.wire.sent;
+        for (name, start, size) in [
+            ("fuses", map::FUSES, map::FUSES_SIZE),
+            ("lock bits", map::LOCK, map::LOCK_SIZE),
+            ("user row", map::USERROW, map::USERROW_SIZE),
+            ("signature", map::SIGNATURE, 3),
+        ] {
+            for at in (u32::from(start)..).take(size) {
+                let err = p.sts(at, 0x12).unwrap_err();
+                assert!(err.contains(&format!("0x{at:06X}")), "{name}: {err}");
+                assert!(p.st_words(at, &[0x12, 0x34]).is_err(), "{name}");
+            }
+        }
+        assert_eq!(p.wire.sent, sent, "bytes went out");
     }
 
     #[test]
