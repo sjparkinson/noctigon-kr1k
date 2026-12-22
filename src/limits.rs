@@ -140,9 +140,9 @@ impl Limits {
         self.fade = Fade::new();
     }
 
-    /// `vddio2` is `MVIO.STATUS.VDDIO2S` (DS40002413B section 19.5.3). PC1 is
-    /// tri-stated without VDDIO2 (section 19.3.2.1), so one reading of it
-    /// missing is off with no fade.
+    /// `vddio2` is false if VDDIO2 is missing, or dipped since the last tick
+    /// with the light on. PC1 is tri-stated without it (DS40002413B section
+    /// 19.3.2.1), so one false is off with no fade.
     ///
     /// Never inlined, since inlined into the firmware's loop it costs flash
     /// and a bigger stack frame for `main`.
