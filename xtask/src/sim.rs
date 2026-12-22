@@ -456,7 +456,7 @@ fn adc_never_answers(sim: Sim, report: &mut Report) -> Result<(), String> {
 
 /// From the cell falling under the floor to PC1 low, both counted. Typed as a
 /// number on purpose, not worked out from the library's constants.
-const COLLAPSE_TICKS: usize = 12;
+const COLLAPSE_TICKS: usize = 6;
 
 fn cell_collapses(mut sim: Sim, report: &mut Report) -> Result<(), String> {
     let rounds = usize::from(CYCLE_TICKS);

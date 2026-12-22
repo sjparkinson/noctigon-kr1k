@@ -54,7 +54,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Cover.** A floor that narrows the window and doesn't close it. While lit, two cell readings running under `battery::COLLAPSE_BELOW` put the light out that tick. PC1 never rises on a cell last read under `battery::LIGHT_FROM` with the light off.
 
-**Unproven.** Simulator, with the cell scripted. Nothing covers a brown-out itself. A trip can take 188 ms, or 203 ms as a light starts, and how this cell sags is unmeasured. Whether a cell that reads `battery::LIGHT_FROM` or more with the light off holds VDD up as the boost converter starts is unmeasured too.
+**Unproven.** Simulator, with the cell scripted. Nothing covers a brown-out itself. A trip can take 94 ms, or 109 ms as a light starts, and how this cell sags is unmeasured. Whether a cell that reads `battery::LIGHT_FROM` or more with the light off holds VDD up as the boost converter starts is unmeasured too.
 
 ### H7. Overheating
 
