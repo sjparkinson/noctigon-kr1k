@@ -46,15 +46,15 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Cover.** `battery::Protection` steps the ceiling down as the cell falls, fades the light off, and keeps it off until the cell reads charged. A light asked on after the last reading with the light off was under `battery::LIGHT_FROM` is kept off the same way, and a press from rest takes that reading before its click or hold can light anything.
 
-**Unproven.** Simulator, with the reading scripted. Every threshold is unmeasured, against a ±4 % reference (table 38-18). The scripted cell doesn't sag under load, so how far a real one falls from its reading with the light off is unknown. A cell kept off stays off until it reads `battery::CHARGED_AT` or comes out, however it rests after.
+**Unproven.** Simulator, with the reading scripted. Every threshold is unmeasured, against a ±4 % reference (table 38-18). The only cell it's been run on that sags under load is a model in the library's tests, a guessed resistance and power, so how far a real one falls from its reading with the light off is unknown. A cell kept off stays off until it reads `battery::CHARGED_AT` or comes out, however it rests after.
 
 ### H6. The MCU browning out with the cell
 
 **Hazard.** VDD is the cell and this torch's BOD is off, so a sagging cell browns the MCU out with no reset while PC1 is high.
 
-**Cover.** A floor that narrows the window and doesn't close it. While lit, two cell readings running under `battery::COLLAPSE_BELOW` put the light out that tick. PC1 never rises on a cell last read under `battery::LIGHT_FROM` with the light off.
+**Cover.** A floor that narrows the window and doesn't close it. While lit, a cell reading under `battery::STEP_DOWN_BELOW` stops the light rising, and each one under `battery::OFF_BELOW` takes a level off it. If that isn't enough, two cell readings running under `battery::COLLAPSE_BELOW` put the light out that tick. PC1 never rises on a cell last read under `battery::LIGHT_FROM` with the light off.
 
-**Unproven.** Simulator, with the cell scripted. Nothing covers a brown-out itself. A trip can take 94 ms, or 109 ms as a light starts, and how this cell sags is unmeasured. Whether a cell that reads `battery::LIGHT_FROM` or more with the light off holds VDD up as the boost converter starts is unmeasured too.
+**Unproven.** Simulator, with the cell scripted. Nothing covers a brown-out itself. A trip can take 94 ms, or 109 ms as a light starts, and how this cell sags, and so whether losing a level a reading keeps up with it, is unmeasured. Whether a cell that reads `battery::LIGHT_FROM` or more with the light off holds VDD up as the boost converter starts is unmeasured too.
 
 ### H7. Overheating
 

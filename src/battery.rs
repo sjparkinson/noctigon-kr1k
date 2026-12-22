@@ -3,7 +3,7 @@
 
 use crate::gradual::Ceiling;
 use crate::ramp::CEILING;
-use crate::sensors::{CYCLE_TICKS, FULL_SCALE};
+use crate::sensors::{CYCLE_TICKS, FULL_SCALE, UNREAD_TICKS};
 use crate::{TICKS_PER_SECOND, u16_from, u32_from};
 
 /// The voltage calibration, against a default of 1024, higher reading higher.
@@ -104,10 +104,11 @@ pub const HOLD_SAMPLES: u16 = SAMPLES_PER_SECOND;
 /// Samples under [`STEP_DOWN_BELOW`] per step down. Unmeasured.
 pub const STEP_SAMPLES: u16 = SAMPLES_PER_SECOND * 5;
 
-/// Samples at [`RECOVER_AT`] or above per step back up. Unmeasured.
+/// Samples at [`RECOVER_AT`] or above before it goes a level up on each. A
+/// bigger step would sag the cell back under [`STEP_DOWN_BELOW`]. Unmeasured.
 pub const RECOVER_SAMPLES: u16 = SAMPLES_PER_SECOND * 4;
 
-/// Levels per step down or up. Unmeasured.
+/// Levels per step down. Unmeasured.
 pub const STEP: u8 = 15;
 
 /// Levels per hold under [`OFF_BELOW`]. Unmeasured.
@@ -133,7 +134,12 @@ pub const GLITCHES: u8 = 3;
 
 /// Ticks per level as the ceiling fades down, and back up. Unmeasured.
 pub const DOWN_EVERY: u8 = 1;
-const UP_EVERY: u8 = 4;
+const UP_EVERY: u8 = 8;
+
+const _: () = assert!(
+    UP_EVERY > UNREAD_TICKS,
+    "a held light would creep up between readings and hunt"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -240,9 +246,15 @@ impl Protection {
 
     /// One reading with the light on and the load settled. True is a
     /// collapse, which latches `flat`.
-    pub fn quick(&mut self, centivolts: u16) -> bool {
+    pub fn quick(&mut self, centivolts: u16, level: u8) -> bool {
         if !plausible(centivolts) {
             return false;
+        }
+        if centivolts < STEP_DOWN_BELOW {
+            // A ceiling on its way down takes the level off in its own tick.
+            let pull = centivolts < OFF_BELOW && self.ceiling.target() >= level;
+            let down = u8::from(pull);
+            self.ceiling.hold(level.saturating_sub(down).max(1));
         }
         if centivolts >= COLLAPSE_BELOW {
             self.sagging = 0;
@@ -298,8 +310,7 @@ impl Protection {
         if voltage >= RECOVER_AT {
             self.high_samples = self.high_samples.saturating_add(1);
             if self.high_samples >= RECOVER_SAMPLES {
-                self.high_samples = 0;
-                ceiling = ceiling.saturating_add(STEP).min(CEILING);
+                ceiling = ceiling.saturating_add(1).min(CEILING);
             }
         } else {
             self.high_samples = 0;
@@ -663,18 +674,37 @@ mod tests {
     }
 
     #[test]
-    fn recovers_a_step_every_4_seconds_at_3_3_volts() {
+    fn recovers_a_level_a_reading_after_4_seconds_at_3_3_volts() {
         let mut lvp = Protection::new();
         assert_eq!(last(&mut lvp, 295, 50, secs(5)), Verdict::Ceiling(35));
         let verdicts = run(&mut lvp, 340, 35, secs(8));
         let up = verdicts
             .iter()
-            .position(|&v| v == Verdict::Ceiling(50))
+            .position(|&v| v == Verdict::Ceiling(36))
             .unwrap();
-        let up = u16::try_from(up).unwrap();
-        assert!(up >= secs(4) && up < secs(8), "{up}");
-        assert_eq!(last(&mut lvp, 340, 0, secs(4)), Verdict::Ceiling(65));
+        assert!(
+            up >= usize::from(secs(4)) && up < usize::from(secs(8)),
+            "{up}"
+        );
+        for (after, verdict) in (36..).zip(&verdicts[up..]) {
+            assert_eq!(*verdict, Verdict::Ceiling(after));
+        }
+        let Verdict::Ceiling(from) = lvp.sample(340, 0) else {
+            panic!("not a ceiling");
+        };
+        assert_eq!(last(&mut lvp, 340, 0, 15), Verdict::Ceiling(from + 15));
         assert_eq!(last(&mut lvp, 340, 0, secs(120)), NONE);
+    }
+
+    #[test]
+    fn a_cell_that_falls_under_3_3_volts_again_stops_recovering_there() {
+        let mut lvp = Protection::new();
+        assert_eq!(last(&mut lvp, 295, 50, secs(5)), Verdict::Ceiling(35));
+        run(&mut lvp, 340, 35, secs(8));
+        run(&mut lvp, 320, 35, secs(4));
+        let stopped = Verdict::Ceiling(lvp.ceiling.target());
+        assert!(all(&run(&mut lvp, 329, 35, secs(600)), stopped));
+        assert!(all(&run(&mut lvp, 340, 35, secs(4) - 1), stopped));
     }
 
     #[test]
@@ -863,19 +893,19 @@ mod tests {
     fn two_readings_in_a_row_under_the_floor_are_a_collapse_from_any_level() {
         let mut lvp = Protection::new();
         run(&mut lvp, 380, CEILING, secs(10));
-        assert!(!lvp.quick(COLLAPSE_BELOW - 1));
-        assert!(!lvp.flat(), "one does nothing");
-        assert!(lvp.quick(COLLAPSE_BELOW - 1));
+        assert!(!lvp.quick(COLLAPSE_BELOW - 1, CEILING));
+        assert!(!lvp.flat(), "one is no collapse");
+        assert!(lvp.quick(COLLAPSE_BELOW - 1, CEILING));
         assert!(lvp.flat());
-        assert!(!lvp.quick(*PLAUSIBLE.start()));
-        assert!(lvp.quick(*PLAUSIBLE.start()));
+        assert!(!lvp.quick(*PLAUSIBLE.start(), CEILING));
+        assert!(lvp.quick(*PLAUSIBLE.start(), CEILING));
     }
 
     #[test]
     fn exactly_the_floor_is_not_under_it() {
         let mut lvp = Protection::new();
         for _ in 0..1000 {
-            assert!(!lvp.quick(COLLAPSE_BELOW));
+            assert!(!lvp.quick(COLLAPSE_BELOW, 100));
         }
         assert!(!lvp.flat());
     }
@@ -884,10 +914,51 @@ mod tests {
     fn a_reading_back_over_the_floor_starts_the_run_again() {
         let mut lvp = Protection::new();
         for _ in 0..1000 {
-            assert!(!lvp.quick(250));
-            assert!(!lvp.quick(COLLAPSE_BELOW));
+            assert!(!lvp.quick(250, 100));
+            assert!(!lvp.quick(COLLAPSE_BELOW, 100));
         }
         assert!(!lvp.flat());
+    }
+
+    #[test]
+    fn each_quick_reading_under_2_9_volts_takes_a_level_off_down_to_level_1() {
+        for cv in [COLLAPSE_BELOW, OFF_BELOW - 1] {
+            let mut lvp = Protection::new();
+            let mut level = 100;
+            for _ in 0..200 {
+                lvp.quick(cv, level);
+                let under = (level - 1).max(1);
+                assert_eq!(lvp.ceiling(), under, "{cv} at {level}");
+                level = under;
+            }
+            assert!(!lvp.flat());
+        }
+    }
+
+    #[test]
+    fn a_quick_reading_from_2_9_to_3_volts_holds_the_light_where_it_is() {
+        for cv in [OFF_BELOW, STEP_DOWN_BELOW - 1] {
+            let mut lvp = Protection::new();
+            for _ in 0..1000 {
+                lvp.quick(cv, 100);
+                assert_eq!(lvp.ceiling(), 100, "{cv}");
+                lvp.tick();
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_held_or_pulled_down_comes_back_up_once_the_cell_does() {
+        let mut lvp = Protection::new();
+        lvp.quick(OFF_BELOW - 1, 100);
+        for up in 0..CEILING - 99 {
+            assert_eq!(lvp.ceiling(), 99 + up);
+            for _ in 0..UP_EVERY {
+                lvp.quick(STEP_DOWN_BELOW, 99 + up);
+                lvp.tick();
+            }
+        }
+        assert_eq!(lvp.ceiling(), CEILING);
     }
 
     #[test]
@@ -896,15 +967,16 @@ mod tests {
         let mut lvp = Protection::new();
         for _ in 0..1000 {
             for cv in garbage {
-                assert!(!lvp.quick(cv), "{cv}");
+                assert!(!lvp.quick(cv, 100), "{cv}");
             }
         }
         assert!(!lvp.flat(), "a dead ADC is no collapse");
+        assert_eq!(lvp.ceiling(), CEILING, "nor a sag");
         for cv in garbage {
             let mut lvp = Protection::new();
-            assert!(!lvp.quick(250));
-            assert!(!lvp.quick(cv), "{cv}");
-            assert!(lvp.quick(250), "{cv}");
+            assert!(!lvp.quick(250, 100));
+            assert!(!lvp.quick(cv, 100), "{cv}");
+            assert!(lvp.quick(250, 100), "{cv}");
         }
     }
 
@@ -912,9 +984,9 @@ mod tests {
     fn the_light_going_out_or_a_rest_starts_the_run_again() {
         let mut lvp = Protection::new();
         for _ in 0..1000 {
-            assert!(!lvp.quick(250));
+            assert!(!lvp.quick(250, 100));
             lvp.dark();
-            assert!(!lvp.quick(250));
+            assert!(!lvp.quick(250, 100));
             lvp.rest();
         }
         assert!(!lvp.flat());
@@ -927,8 +999,8 @@ mod tests {
         for raw in 0..=FULL_SCALE {
             let cv = centivolts(raw);
             let mut lvp = Protection::new();
-            assert!(!lvp.quick(cv), "raw {raw}");
-            let collapsed = lvp.quick(cv);
+            assert!(!lvp.quick(cv, 100), "raw {raw}");
+            let collapsed = lvp.quick(cv, 100);
             assert_eq!(collapsed, plausible(cv) && cv < COLLAPSE_BELOW, "raw {raw}");
             assert_eq!(lvp.flat(), collapsed, "raw {raw}");
             collapses += u32::from(collapsed);
@@ -940,8 +1012,8 @@ mod tests {
     fn a_collapse_is_flat_until_a_reading_with_the_light_off_says_its_charged() {
         let mut lvp = Protection::new();
         run(&mut lvp, 380, CEILING, secs(10));
-        assert!(!lvp.quick(250));
-        assert!(lvp.quick(250));
+        assert!(!lvp.quick(250, CEILING));
+        assert!(lvp.quick(250, CEILING));
         assert_eq!(lvp.sample(CHARGED_AT - 1, 0), NONE);
         assert_eq!(lvp.sample(400, 1), NONE);
         assert!(lvp.flat());
@@ -951,15 +1023,15 @@ mod tests {
     }
 
     #[test]
-    fn quick_readings_never_reach_the_filter_the_holds_or_the_ceiling() {
+    fn quick_readings_never_reach_the_filter_the_holds_or_where_the_ceilings_heading() {
         let mut lvp = Protection::new();
         run(&mut lvp, 295, 100, secs(5) - 1);
         for _ in 0..1000 {
-            lvp.quick(COLLAPSE_BELOW);
-            lvp.quick(400);
+            lvp.quick(COLLAPSE_BELOW, 100);
+            lvp.quick(400, 100);
         }
         assert_eq!(lvp.centivolts(), Some(295));
-        assert_eq!(lvp.ceiling(), CEILING);
+        assert_eq!(lvp.ceiling.target(), CEILING);
         assert_eq!(lvp.sample(295, 100), Verdict::Ceiling(100 - STEP));
     }
 

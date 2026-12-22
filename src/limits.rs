@@ -187,7 +187,7 @@ impl Limits {
                         self.fault = true;
                     }
                 }
-                collapsed = settled && self.protection.quick(centivolts);
+                collapsed = settled && self.protection.quick(centivolts, level);
             }
             Some(Reading::Temperature(raw)) => {
                 let sixteenths = self.calibration.sixteenths(raw);
@@ -398,9 +398,12 @@ mod tests {
     fn a_flat_cell_fades_down_the_ramp_before_it_turns_off() {
         let mut run = Run::new();
         run.ui = CEILING;
-        run.secs(1);
+        // Low enough for the filter to get there before the light does.
+        run.adc.voltage = voltage_reading(300);
+        assert_eq!(run.secs(1), CEILING);
         run.adc.voltage = voltage_reading(280);
-        assert_eq!(run.secs(4), CEILING);
+        let level = run.secs(1);
+        assert!(level > 1 && level < CEILING, "{level}");
         assert_eq!(run.offs, 0);
         run.secs(10);
         assert_eq!(run.offs, 1);
@@ -521,7 +524,9 @@ mod tests {
             run.ticks(COLLAPSE_TICKS as u32);
             let lit = run.levels[fell..].iter().take_while(|&&l| l > 0).count();
             assert!(lit < COLLAPSE_TICKS, "at {at}: still lit after {lit} ticks");
-            assert!(run.levels[fell..fell + lit].iter().all(|&l| l == CEILING));
+            // The first of the two readings takes a level off.
+            let shown = &run.levels[fell..fell + lit];
+            assert!(shown.iter().all(|&l| l >= CEILING - 1), "at {at}");
             assert!(run.levels[fell + lit..].iter().all(|&l| l == 0), "at {at}");
             assert_eq!(run.offs, 1, "at {at}");
             assert_eq!(run.limits.health(), Health::Flat, "at {at}");
@@ -548,12 +553,13 @@ mod tests {
     }
 
     #[test]
-    fn exactly_2_80_volts_is_left_to_the_filter_and_the_holds() {
+    fn exactly_2_80_volts_is_pulled_down_and_no_collapse() {
         let mut run = Run::new();
         run.ui = CEILING;
         run.secs(2);
         run.adc.voltage = voltage_reading(battery::COLLAPSE_BELOW);
-        assert_eq!(run.secs(2), CEILING, "not a collapse");
+        let level = run.secs(1);
+        assert!(level > 1 && level < CEILING, "{level}");
         run.secs(20);
         assert_eq!(run.offs, 1);
         let lit = run.lit();
@@ -564,7 +570,38 @@ mod tests {
         run.adc.voltage = voltage_reading(battery::COLLAPSE_BELOW - 1);
         run.secs(2);
         let lit = run.lit();
-        assert_eq!(lit.last(), Some(&CEILING));
+        assert_eq!(lit.last(), Some(&(CEILING - 1)));
+    }
+
+    #[test]
+    fn a_sagging_cell_loses_a_level_a_reading_and_gets_it_back() {
+        let mut run = Run::new();
+        run.ui = 100;
+        run.secs(2);
+        run.adc.voltage = voltage_reading(battery::OFF_BELOW - 1);
+        // Ten of a round's sixteen ticks read the cell.
+        assert_eq!(run.ticks(u32::from(CYCLE_TICKS) / 2), 95);
+        run.adc.voltage = voltage_reading(battery::STEP_DOWN_BELOW - 1);
+        let held = run.ticks(2);
+        assert_eq!(run.secs(2), held, "held under 3.00 V");
+        run.adc.voltage = voltage_reading(battery::STEP_DOWN_BELOW);
+        assert_eq!(run.secs(3), 100);
+        assert_eq!(run.offs, 0);
+    }
+
+    #[test]
+    fn a_sagging_cell_holds_a_ramp_back() {
+        let mut run = Run::new();
+        run.ui = 60;
+        run.secs(1);
+        run.adc.voltage = voltage_reading(battery::STEP_DOWN_BELOW - 1);
+        for ui in 60..=CEILING {
+            run.ui = ui;
+            run.tick();
+        }
+        let level = run.level();
+        assert!(level <= 60 + UNREAD_TICKS + 1, "{level}");
+        assert_eq!(run.ticks(16), level, "and keeps it there");
     }
 
     #[test]

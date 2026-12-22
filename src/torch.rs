@@ -240,6 +240,9 @@ impl<T: Copy + PartialEq> Changes<T> {
 }
 
 #[cfg(test)]
+mod sag;
+
+#[cfg(test)]
 mod tests {
     extern crate std;
 
@@ -1269,7 +1272,8 @@ mod tests {
         at_the_top(&mut torch);
         torch.adc.voltage = voltage_reading(battery::COLLAPSE_BELOW - 1);
         let mut ticks = 0;
-        while torch.level() == CEILING {
+        while torch.level() > 0 {
+            assert!(torch.level() >= CEILING - 1, "{}", torch.level());
             torch.tick(false);
             ticks += 1;
         }
@@ -1350,7 +1354,7 @@ mod tests {
         let mut levels = Vec::new();
         Rig::play_with(collapses.actions(), |rig, _| levels.push(rig.level()));
         let lit: Vec<u8> = levels.iter().copied().filter(|&l| l > 0).collect();
-        assert_eq!(lit.last(), Some(&CEILING), "no fade");
+        assert_eq!(lit.last(), Some(&(CEILING - 1)), "no fade");
         let dark = levels.iter().rev().take_while(|&&l| l == 0).count();
         assert!(dark > 16 - 12, "{dark} ticks dark at the end");
     }
