@@ -36,6 +36,7 @@ mod world;
 use std::env;
 use std::fmt::Display;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -52,7 +53,7 @@ commands:
   ping <port>           check the programmer can see the chip, writing nothing,
                           though expect it to reset as UPDI turns off
   backup <port> <dir>     save the chip's flash, EEPROM, fuses, lock bits, user
-                          row and serial number into <dir>
+                          row and serial number into <dir>, new or empty
   flash <port> [file.hex] build and flash the firmware, or flash file.hex
   restore <port> <dir>    put <dir>/flash.hex and <dir>/eeprom.hex back, on the
                           chip whose serial number is in <dir>/serial.hex and
@@ -325,29 +326,16 @@ fn backup_from<W: Wire>(
     open: impl FnOnce() -> Result<W, String>,
     dir: &Path,
 ) -> Result<(), String> {
-    let flash_path = dir.join("flash.hex");
-    if flash_path.exists() {
-        return Err(format!(
-            "{} already exists. Move it somewhere safe first; if it's the factory \
-             firmware, it's the only copy",
-            flash_path.display()
-        ));
-    }
+    let dir = vacant(dir)?;
 
     let mut p = Programmer::connect_for_programming(open()?)?;
-    let read = read_chip(&mut p);
+    let read = read_chip_twice(&mut p);
     // Leave programming mode even after a failed read, and report the first error.
     let left = p.leave();
     let chip = read?;
     report_stamp("the chip's flash", &chip.flash);
 
-    fs::create_dir_all(dir).map_err(at(dir))?;
-    write(&flash_path, &ihex::encode(&chip.flash))?;
-    write(&dir.join("eeprom.hex"), &ihex::encode(&chip.eeprom))?;
-    write(&dir.join("fuses.hex"), &ihex::encode(&chip.fuses))?;
-    write(&dir.join("lock.hex"), &ihex::encode(&chip.lock))?;
-    write(&dir.join("userrow.hex"), &ihex::encode(&chip.userrow))?;
-    write(&dir.join("serial.hex"), &ihex::encode(chip.serial.bytes()))?;
+    save(&chip, &dir)?;
     eprintln!(
         "saved flash, EEPROM, fuses, lock bits and user row (those three for reference, never \
          written back) and the chip's serial number, {}, to {}",
@@ -373,6 +361,87 @@ struct Chip {
     lock: Vec<u8>,
     userrow: Vec<u8>,
     serial: SerialNumber,
+}
+
+impl Chip {
+    fn parts(&self) -> [(&'static str, &[u8]); 6] {
+        [
+            ("flash", &self.flash),
+            ("eeprom", &self.eeprom),
+            ("fuses", &self.fuses),
+            ("lock", &self.lock),
+            ("userrow", &self.userrow),
+            ("serial", self.serial.bytes()),
+        ]
+    }
+}
+
+/// `dir` with any links followed, if it's empty or doesn't exist yet.
+fn vacant(dir: &Path) -> Result<PathBuf, String> {
+    if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Ok(dir.to_path_buf());
+    }
+    let dir = fs::canonicalize(dir).map_err(at(dir))?;
+    let held = fs::read_dir(&dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .map_err(at(&dir))?;
+    held.iter().min().map_or(Ok(()), |name| {
+        Err(format!(
+            "{} already has {} in it, and a backup needs a new or empty directory. Move the \
+             whole directory somewhere safe first; if it's the factory firmware, it's the only \
+             copy",
+            dir.display(),
+            name.display()
+        ))
+    })?;
+    Ok(dir)
+}
+
+/// Whole or not at all, since `restore` would take a mix of two backups.
+fn save(chip: &Chip, dir: &Path) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(format!("{} can't be a backup's directory", dir.display()));
+    };
+    let mut partial = name.to_os_string();
+    partial.push(format!(".partial-{}", std::process::id()));
+    let partial = parent.join(partial);
+
+    fs::create_dir_all(parent).map_err(at(parent))?;
+    fs::create_dir(&partial).map_err(at(&partial))?;
+    let saved = chip
+        .parts()
+        .into_iter()
+        .try_for_each(|(name, bytes)| {
+            write(
+                &partial.join(name).with_extension("hex"),
+                &ihex::encode(bytes),
+            )
+        })
+        .and_then(|()| fs::rename(&partial, dir).map_err(at(dir)));
+    if saved.is_err() {
+        _ = fs::remove_dir_all(&partial);
+    }
+    saved
+}
+
+/// `stty` leaves parity errors unreported, so one read can be quietly wrong.
+fn read_chip_twice<W: Wire>(p: &mut Programmer<W>) -> Result<Chip, String> {
+    let chip = read_chip(p)?;
+    eprintln!("reading it all again to compare");
+    let again = read_chip(p)?;
+    for ((name, first), (_, second)) in chip.parts().into_iter().zip(again.parts()) {
+        if let Some(at) = first.iter().zip(second).position(|(a, b)| a != b) {
+            return Err(format!(
+                "two reads of the {name} differ at byte {at:#06x}, so the line is getting some \
+                 wrong. Nothing was saved. Lift the probe, re-seat it and try again"
+            ));
+        }
+    }
+    Ok(chip)
 }
 
 fn read_chip<W: Wire>(p: &mut Programmer<W>) -> Result<Chip, String> {
@@ -770,7 +839,95 @@ mod tests {
         backup_from(on(&mut chip()), &dir).unwrap();
 
         let err = backup_from(no_port, &dir).unwrap_err();
-        assert!(err.contains("already exists"), "{err}");
+        assert!(err.contains("already has eeprom.hex in it"), "{err}");
+        assert!(err.contains("Move the whole directory"), "{err}");
+    }
+
+    #[test]
+    fn backup_refuses_a_directory_with_any_one_of_its_files_or_a_dangling_link() {
+        for name in ["flash", "eeprom", "fuses", "lock", "userrow", "serial"] {
+            let scratch = Scratch::new(&format!("one-{name}"));
+            let dir = scratch.backup();
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{name}.hex"));
+            write(&path, "kept").unwrap();
+            let err = backup_from(no_port, &dir).unwrap_err();
+            assert!(err.contains(&format!("{name}.hex")), "{err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "kept");
+
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("nowhere", &path).unwrap();
+            let err = backup_from(no_port, &dir).unwrap_err();
+            assert!(err.contains(&format!("{name}.hex")), "{err}");
+        }
+
+        let scratch = Scratch::new("dangling");
+        let link = scratch.0.path().join("torch");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        assert!(backup_from(no_port, &link).is_err());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn backup_fills_an_empty_directory_or_one_behind_a_link() {
+        let scratch = Scratch::new("empty");
+        let (dir, link) = (scratch.backup(), scratch.0.path().join("link"));
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+
+        backup_from(on(&mut chip()), &link).unwrap();
+        assert_eq!(names_in(&dir).len(), 6);
+        assert_eq!(names_in(dir.parent().unwrap()), ["torch"]);
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        restore_onto(on(&mut chip()), &link).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_cant_be_put_in_place_leaves_nothing_behind() {
+        let scratch = Scratch::new("in-the-way");
+        let dir = scratch.backup();
+        let mut dd = chip();
+        let open = on(&mut dd);
+        let late = || {
+            fs::create_dir_all(&dir).unwrap();
+            write(&dir.join("notes"), "kept").unwrap();
+            open()
+        };
+        assert!(backup_from(late, &dir).is_err());
+        assert_eq!(names_in(&dir), ["notes"]);
+        assert_eq!(names_in(dir.parent().unwrap()), ["torch"]);
+        dd.assert_let_go();
+    }
+
+    #[test]
+    fn a_backup_whose_two_reads_differ_saves_nothing() {
+        let sizes = [("flash", 256), ("lock", 4), ("userrow", 32), ("serial", 16)];
+        for (name, size) in sizes {
+            let scratch = Scratch::new(&format!("noise-{name}"));
+            let dir = scratch.backup();
+            let mut dd = chip();
+            let mut spoilt = false;
+            let line = BadLine::spoiling(&mut dd, |buf| {
+                // The SIB is 16 bytes too, and all ASCII.
+                if buf.len() == size && !buf.starts_with(b"AVR") && !spoilt {
+                    buf[1] ^= 0x04;
+                    spoilt = true;
+                }
+            });
+            let err = backup_from(|| Ok(line), &dir).unwrap_err();
+            assert!(err.contains("two reads of the"), "{name}: {err}");
+            assert!(err.contains("Nothing was saved"), "{name}: {err}");
+            assert!(!dir.exists(), "{name}");
+            dd.assert_let_go();
+        }
     }
 
     #[test]
