@@ -16,8 +16,55 @@ pub fn encode(image: &[u8]) -> String {
     out
 }
 
-pub fn decode(text: &str) -> Result<Vec<u8>, String> {
+/// Well past any image worth naming the size of, and short of a wild address
+/// taking gigabytes.
+const ADDRESS_END: usize = 0x10_0000;
+
+pub struct Hex {
+    bytes: Vec<Option<u8>>,
+    longest_record: usize,
+}
+
+impl Hex {
+    /// Fills any gap with 0xFF, as erased flash reads.
+    pub fn filled(&self) -> Vec<u8> {
+        self.bytes.iter().map(|b| b.unwrap_or(0xFF)).collect()
+    }
+
+    pub fn without_gaps(self) -> Result<Vec<u8>, String> {
+        let gap = self.bytes.iter().position(Option::is_none);
+        self.bytes
+            .into_iter()
+            .collect::<Option<_>>()
+            .ok_or_else(|| {
+                format!(
+                    "nothing for address {:#06x}, so part of the file is missing",
+                    gap.unwrap_or_default()
+                )
+            })
+    }
+
+    /// A linker leaves gaps to align a section or place one far away, so only
+    /// a short one that whole records would fill counts.
+    pub fn lost_records(&self, short: usize) -> Result<(), String> {
+        let mut at = 0_usize;
+        for run in self.bytes.chunk_by(|a, b| a.is_some() == b.is_some()) {
+            let whole = |n: usize| n.checked_rem(self.longest_record) == Some(0);
+            if run.first() == Some(&None) && run.len() < short && whole(at) && whole(run.len()) {
+                return Err(format!(
+                    "{} bytes are missing at {at:#06x}, which looks like lost lines",
+                    run.len()
+                ));
+            }
+            at = at.saturating_add(run.len());
+        }
+        Ok(())
+    }
+}
+
+pub fn decode(text: &str) -> Result<Hex, String> {
     let mut image = Vec::new();
+    let mut longest_record = 0;
     let mut base = 0usize;
 
     for (line, n) in text.lines().zip(1_usize..) {
@@ -56,17 +103,24 @@ pub fn decode(text: &str) -> Result<Vec<u8>, String> {
             (0x00, _) => {
                 let start = base.checked_add(address);
                 let end = start.and_then(|start| start.checked_add(data.len()));
-                let (Some(start), Some(end)) = (start, end) else {
+                let (Some(start), Some(end)) = (start, end.filter(|&end| end <= ADDRESS_END))
+                else {
                     return Err(at("address out of range"));
                 };
                 if image.len() < end {
-                    image.resize(end, 0xFF);
+                    image.resize(end, None);
                 }
                 for (to, &from) in image.iter_mut().skip(start).zip(data) {
-                    *to = from;
+                    *to = Some(from);
                 }
+                longest_record = longest_record.max(data.len());
             }
-            (0x01, _) => return Ok(image),
+            (0x01, _) => {
+                return Ok(Hex {
+                    bytes: image,
+                    longest_record,
+                });
+            }
             (0x02, &[hi, lo]) => base = usize::from(u16::from_be_bytes([hi, lo])) << 4,
             (0x04, &[hi, lo]) => base = usize::from(u16::from_be_bytes([hi, lo])) << 16,
             (0x03 | 0x05, _) => {} // start addresses mean nothing for AVR flash
@@ -100,6 +154,65 @@ fn sum(bytes: &[u8]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(text: &str) -> Result<Vec<u8>, String> {
+        super::decode(text).map(|hex| hex.filled())
+    }
+
+    #[test]
+    fn refuses_an_address_past_a_megabyte_before_making_room_for_it() {
+        for (base, address, data, ok) in [
+            (0x000F, 0xFFFE, &[0x12, 0x34][..], true),
+            (0x000F, 0xFFFF, &[0x12, 0x34], false),
+            (0x0010, 0x0000, &[0x12], false),
+            (0xFFFF, 0xFFFF, &[0x12], false),
+        ] {
+            let [hi, lo] = u16::to_be_bytes(base);
+            let text = format!("{}{}{END}", rec(0, 0x04, &[hi, lo]), rec(address, 0, data));
+            let decoded = decode(&text);
+            assert_eq!(decoded.is_ok(), ok, "{base:#06x} {address:#06x}");
+            if let Err(err) = decoded {
+                assert_eq!(err, "line 2: address out of range");
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_file_has_a_byte_for_every_address_even_one_of_ff() {
+        let text = encode(&[0xFF; 40]);
+        let whole = super::decode(&text).unwrap().without_gaps().unwrap();
+        assert_eq!(whole, [0xFF; 40]);
+
+        let lost: String = text.split_inclusive('\n').skip(1).collect();
+        let err = super::decode(&lost).unwrap().without_gaps().unwrap_err();
+        assert!(err.contains("address 0x0000"), "{err}");
+    }
+
+    #[test]
+    fn a_gap_of_whole_records_is_lost_lines_and_a_linkers_gap_is_not() {
+        let line = [0x12; 16];
+        let check = |records: &[(u16, &[u8])]| {
+            let mut text: String = records.iter().map(|&(at, d)| rec(at, 0, d)).collect();
+            text.push_str(END);
+            super::decode(&text).unwrap().lost_records(512)
+        };
+        assert_eq!(check(&[(0, &line), (16, &line), (32, &line[..6])]), Ok(()));
+        for (lost, records) in [
+            ("first", [(16, &line[..]), (32, &line)]),
+            ("middle", [(0, &line), (32, &line[..2])]),
+            ("two", [(0, &line), (48, &line)]),
+        ] {
+            let err = check(&records).unwrap_err();
+            assert!(err.contains("lost lines"), "{lost}: {err}");
+        }
+        for (gap, records) in [
+            ("one byte to align", [(0, &line[..15]), (16, &line[..])]),
+            ("after a short record", [(0, &line[..6]), (64, &line)]),
+            ("a section far away", [(0, &line), (0x7F00, &line)]),
+        ] {
+            assert_eq!(check(&records), Ok(()), "{gap}");
+        }
+    }
 
     #[test]
     fn decodes_what_it_encodes() {

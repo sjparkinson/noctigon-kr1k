@@ -80,10 +80,9 @@ fn main() -> ExitCode {
         ["flash", port] => build()
             .and_then(|(elf, _)| crc::sign(&elf.flash_image(), &stamp::current(&root())))
             .and_then(|image| flash(port, &image)),
-        ["flash", port, file] => this_boards_hex(Path::new(file))
-            .and_then(|()| read_hex(Path::new(file)))
-            .and_then(|image| signed(&image).map(|()| image))
-            .and_then(|image| flash(port, &image)),
+        ["flash", port, file] => {
+            read_firmware(Path::new(file)).and_then(|image| flash(port, &image))
+        }
         ["restore", port, dir] => restore(port, Path::new(dir)),
         ["simulate"] => simulate::interactive(),
         ["simulate", script @ ..] => simulate::script(script),
@@ -248,6 +247,31 @@ fn ping(port: &str) -> Result<(), String> {
     p.disconnect()?;
     println!("found {}", String::from_utf8_lossy(&sib).trim_end());
     Ok(())
+}
+
+fn read_firmware(path: &Path) -> Result<Vec<u8>, String> {
+    this_boards_hex(path)?;
+    let text = fs::read_to_string(path).map_err(at(path))?;
+    let hex = ihex::decode(&text).map_err(at(path))?;
+    hex.lost_records(map::FLASH_PAGE).map_err(at(path))?;
+    let image = hex.filled();
+    starts_with_a_jump(&image).map_err(at(path))?;
+    signed(&image)?;
+    Ok(image)
+}
+
+/// `rjmp k` is 1100 kkkk kkkk kkkk.
+fn starts_with_a_jump(image: &[u8]) -> Result<(), String> {
+    let Some(first) = layout::word(image, 0) else {
+        return Err("the image is empty, so it isn't firmware".into());
+    };
+    if layout::jmp_target(image, 0).is_some() || first & 0xF000 == 0xC000 {
+        return Ok(());
+    }
+    Err(format!(
+        "the image starts with {first:#06x} rather than a jump, so it isn't firmware or its \
+         start is missing"
+    ))
 }
 
 /// An image has no model in it, so the name is all there is to check, and a
@@ -423,10 +447,22 @@ fn read_backup(dir: &Path) -> Result<Backup, String> {
     let serial = SerialNumber::from_bytes(&read_hex(&serial_path)?).map_err(at(&serial_path))?;
     serial.check_saved(dir)?;
     Ok(Backup {
-        flash: read_hex(&dir.join("flash.hex"))?,
-        eeprom: read_hex(&dir.join("eeprom.hex"))?,
+        flash: read_whole(&dir.join("flash.hex"), map::FLASH_SIZE)?,
+        eeprom: read_whole(&dir.join("eeprom.hex"), map::EEPROM_SIZE)?,
         serial,
     })
+}
+
+fn read_whole(path: &Path, size: usize) -> Result<Vec<u8>, String> {
+    let bytes = read_hex(path)?;
+    if bytes.len() == size {
+        return Ok(bytes);
+    }
+    Err(format!(
+        "{}: {} bytes, where `backup` saves {size}, so it isn't a whole backup",
+        path.display(),
+        bytes.len()
+    ))
 }
 
 /// The chip erase wipes EEPROM too unless the EESAVE fuse is set, so pass
@@ -469,7 +505,9 @@ fn write_and_verify<W: Wire>(
 
 fn read_hex(path: &Path) -> Result<Vec<u8>, String> {
     let text = fs::read_to_string(path).map_err(at(path))?;
-    ihex::decode(&text).map_err(at(path))
+    ihex::decode(&text)
+        .and_then(ihex::Hex::without_gaps)
+        .map_err(at(path))
 }
 
 fn write(path: &Path, contents: &str) -> Result<(), String> {
@@ -528,7 +566,7 @@ mod tests {
     use super::updi::{Programmer, SerialNumber};
     use super::{
         TempDir, backup_from, chip_build, commas, crc, firmware_build, ihex, layout, load, program,
-        read_hex, restore_onto, root, row, signed, stamp, this_boards_hex, write,
+        read_firmware, read_hex, restore_onto, root, row, signed, stamp, this_boards_hex, write,
     };
 
     fn build_example(name: &str) -> (bool, String) {
@@ -702,12 +740,71 @@ mod tests {
     #[test]
     fn flash_takes_only_a_signed_image() {
         let image = crc::sign(&[0x12, 0x34, 0x56], &stamp::TEST).unwrap();
-        let round_trip = ihex::decode(&ihex::encode(&image)).unwrap();
-        assert!(signed(&round_trip).is_ok());
+        assert!(signed(&image).is_ok());
 
         let mut broken = image;
         broken[1] ^= 1;
         assert!(signed(&broken).is_err());
+    }
+
+    fn without_line(text: &str, n: usize) -> String {
+        let lines = text.split_inclusive('\n').enumerate();
+        lines.filter(|&(i, _)| i != n).map(|(_, l)| l).collect()
+    }
+
+    #[test]
+    fn restore_refuses_a_part_of_a_backup_before_it_opens_the_port() {
+        let end = ":00000001FF\n";
+        for (name, lines) in [("flash.hex", FLASH_SIZE / 16), ("eeprom.hex", 16)] {
+            let scratch = Scratch::new(&format!("part-{name}"));
+            let dir = scratch.backup();
+            backup_from(on(&mut chip()), &dir).unwrap();
+            let path = dir.join(name);
+            let whole = fs::read_to_string(&path).unwrap();
+            for (part, why) in [
+                (end.to_string(), "0 bytes"),
+                (without_line(&whole, 0), "address 0x0000"),
+                (without_line(&whole, 3), "address 0x0030"),
+                (without_line(&whole, lines - 1), "isn't a whole backup"),
+                (whole.replace(end, ""), "end-of-file"),
+                (ihex::encode(&vec![0x12; lines * 16 + 1]), "isn't a whole"),
+            ] {
+                write(&path, &part).unwrap();
+                let err = restore_onto(no_port, &dir).unwrap_err();
+                assert!(err.contains(name), "{err}");
+                assert!(err.contains(why), "{name}, {why}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn flash_refuses_a_file_that_is_empty_or_missing_lines_or_isnt_firmware() {
+        let scratch = Scratch::new("firmware");
+        let path = scratch.0.path().join("stock-kr1k-0284.hex");
+        let read = |text: &str| {
+            write(&path, text).unwrap();
+            read_firmware(&path)
+        };
+
+        let mut stock = vec![0x12; 0x3B7E];
+        for start in [&[0x0C, 0x94, 0x3E, 0x00][..], &[0x45, 0xC0]] {
+            stock[..start.len()].copy_from_slice(start);
+            assert_eq!(read(&ihex::encode(&stock)).unwrap(), stock);
+        }
+
+        let whole = ihex::encode(&stock);
+        for (text, why) in [
+            (":00000001FF\n".to_string(), "empty"),
+            (ihex::encode(&[0x0C]), "empty"),
+            (ihex::encode(&[0x0C, 0x94]), "rather than a jump"),
+            (ihex::encode(&[0xFF; 64]), "rather than a jump"),
+            (ihex::encode(&stock[2..]), "rather than a jump"),
+            (without_line(&whole, 0), "lost lines"),
+            (without_line(&whole, 100), "lost lines"),
+        ] {
+            let err = read(&text).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
     }
 
     #[test]
