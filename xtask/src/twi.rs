@@ -1,5 +1,5 @@
 //! TWI0's host and the AW2016 on its bus, for sim.rs's fake chip. Sections
-//! are DS40002413B's and quoted headings the AW2016 datasheet's (Awinic V1.3).
+//! are DS40002413B's and quoted headings the AW2016 datasheet's (Awinic V1.4).
 
 use kr1k::aw2016::{ADDRESS, CHGDIS, CHIPEN, GCR1, GCR2, IMAX_5MA, LCFG1, LCTR, PWM1, RESET, RSTR};
 use kr1k::board::{AUX_BLUE, AUX_GREEN, AUX_RED};

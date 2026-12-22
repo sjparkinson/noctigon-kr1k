@@ -53,4 +53,4 @@ Download links checked against these hashes on 2026-11-16. Microchip's www site 
 
 ## Not Microchip's
 
-The AW2016, the I²C RGB driver for the aux LEDs, is Awinic's part. Its datasheet (`DS_AW2016_EN_V1.4`, dated 2026-04-14 on [Awinic's product page](https://www.awinic.com/en/productDetail/AW2016QNR)) has no stable public download link that a script can fetch, and the page states no licence to redistribute it, so it isn't listed here or kept in this directory. Fetch it by hand from that page if you need it, and keep it local.
+The AW2016, the I²C RGB driver for the aux LEDs, is Awinic's part. Its datasheet (`DS_AW2016_EN_V1.4`, dated 2026-04-14 on [Awinic's product page](https://www.awinic.com/en/productDetail/AW2016QNR)) is linked from that page. The link worked with `curl` on 2026-12-22, but its URL has an opaque ID in it that may change, so it isn't given here. The page states no licence to redistribute the file, so keep your copy local and out of this repo.
