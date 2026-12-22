@@ -1744,6 +1744,8 @@ pub(crate) mod tests {
             pub lock: [u8; map::LOCK_SIZE],
             pub userrow: [u8; map::USERROW_SIZE],
             pub sib: [u8; 16],
+            /// How many bytes of it arrive.
+            pub sib_reply: usize,
             pub asleep: bool,
             pub breaks: usize,
             pub sent: usize,
@@ -1815,6 +1817,7 @@ pub(crate) mod tests {
                     userrow: [0xFF; map::USERROW_SIZE],
                     // Only NVM_VERSION is confirmed; the rest is DS figure 36-20.
                     sib: *b"AVR     P:2D:1-3",
+                    sib_reply: 16,
                     asleep: false,
                     breaks: 0,
                     sent: 0,
@@ -1977,7 +1980,7 @@ pub(crate) mod tests {
                         Expect::Key(Vec::new())
                     }
                     0xE5 => {
-                        self.replies.extend(self.sib);
+                        self.replies.extend(&self.sib[..self.sib_reply]);
                         Expect::Sync
                     }
                     0x08 => Expect::LdsAddress(Vec::new()),

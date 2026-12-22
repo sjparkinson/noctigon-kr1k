@@ -237,16 +237,20 @@ fn open(port: &str) -> Result<Port, String> {
     Port::open(port)
 }
 
-fn connect(port: &str) -> Result<Programmer<Port>, String> {
-    Programmer::connect(open(port)?)
-}
-
 fn ping(port: &str) -> Result<(), String> {
-    let mut p = connect(port)?;
-    let sib = p.sib()?;
-    p.disconnect()?;
+    let sib = ping_over(open(port)?)?;
     println!("found {}", String::from_utf8_lossy(&sib).trim_end());
     Ok(())
+}
+
+fn ping_over(wire: impl Wire) -> Result<[u8; 16], String> {
+    let mut p = Programmer::connect(wire)?;
+    let sib = p.sib();
+    // Turn UPDI off even after a failed read, and report the first error.
+    let left = p.disconnect();
+    let sib = sib?;
+    left?;
+    Ok(sib)
 }
 
 fn read_firmware(path: &Path) -> Result<Vec<u8>, String> {
@@ -596,8 +600,9 @@ mod tests {
     use super::updi::tests::images;
     use super::updi::{Programmer, SerialNumber, Wire};
     use super::{
-        TempDir, backup_from, chip_build, commas, crc, firmware_build, ihex, layout, load, program,
-        read_firmware, read_hex, restore_onto, root, row, signed, stamp, this_boards_hex, write,
+        TempDir, backup_from, chip_build, commas, crc, firmware_build, ihex, layout, load,
+        ping_over, program, read_firmware, read_hex, restore_onto, root, row, signed, stamp,
+        this_boards_hex, write,
     };
 
     fn build_example(name: &str) -> (bool, String) {
@@ -1092,6 +1097,20 @@ mod tests {
 
     fn program_over(line: BadLine, flash: &[u8], eeprom: Option<&[u8]>) -> Result<(), String> {
         program(|| Programmer::connect_for_programming(line), flash, eeprom)
+    }
+
+    #[test]
+    fn ping_turns_updi_off_whether_or_not_it_reads_the_sib() {
+        let mut dd = chip();
+        assert_eq!(&ping_over(&mut dd).unwrap(), b"AVR     P:2D:1-3");
+        assert!(dd.updi_disabled, "UPDI was left on");
+        assert_eq!(dd.stores_in + dd.keys, 0);
+
+        let mut dd = chip();
+        dd.sib_reply = 9;
+        let err = ping_over(&mut dd).unwrap_err();
+        assert!(err.contains("no reply from the chip"), "{err}");
+        assert!(dd.updi_disabled, "UPDI was left on");
     }
 
     #[test]
