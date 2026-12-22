@@ -82,6 +82,16 @@ impl Aw2016 {
         &mut self.regs[usize::from(at)]
     }
 
+    /// Awake and white, for a start with the chip already running.
+    pub fn left_lit(&mut self) -> Result<(), String> {
+        self.write(0, GCR1, CHIPEN)?;
+        for channel in 0..3 {
+            self.write(WAKE_CLOCKS, LCFG1.saturating_add(channel), CUR)?;
+            self.write(WAKE_CLOCKS, PWM1.saturating_add(channel), u8::MAX)?;
+        }
+        self.write(WAKE_CLOCKS, LCTR, ENABLES)
+    }
+
     pub fn awake(&self) -> bool {
         self.reg(GCR1) & CHIPEN != 0
     }

@@ -1,6 +1,6 @@
 //! What the simulated chip sees, which is a script's scene plus the fuse bytes.
 
-use kr1k::regs::{FUSE_MVSYSCFG, FUSE_MVSYSCFG_SINGLE, addr as reg};
+use kr1k::regs::{self, FUSE_MVSYSCFG, FUSE_MVSYSCFG_SINGLE, addr as reg};
 use kr1k::selftest::{Faults, Fuses};
 use kr1k::sensors::Channel;
 use kr1k::testing::Scene;
@@ -15,6 +15,25 @@ pub const FUSE_BYTES: usize = 9;
 pub const FACTORY_FUSES: [u8; FUSE_BYTES] = [0x00, 0x00, 0x00, 0xFF, 0xFF, 0xD0, 0x08, 0x00, 0x00];
 
 const OSCCFG: usize = reg::FUSE_OSCCFG - reg::FUSE_WDTCFG;
+
+/// One for each field `Fuses::ok` checks. What the real chip does with each at
+/// reset isn't modelled, only how it reads.
+pub const BAD_FUSES: [(usize, u8); 8] = [
+    (reg::FUSE_WDTCFG, regs::WDT_PERIOD_8KCLK),
+    (reg::FUSE_WDTCFG, regs::WDT_WINDOW_8CLK),
+    (reg::FUSE_OSCCFG, regs::FUSE_CLKSEL_OSC32K),
+    (
+        reg::FUSE_SYSCFG0,
+        regs::FUSE_UPDIPINCFG_GPIO | regs::FUSE_CRCSEL_CRC16,
+    ),
+    (
+        reg::FUSE_SYSCFG0,
+        regs::FUSE_UPDIPINCFG_UPDI | regs::FUSE_CRCSEL_CRC32,
+    ),
+    (reg::FUSE_SYSCFG1, 0),
+    (reg::FUSE_CODESIZE, 0x20),
+    (reg::FUSE_BOOTSIZE, 0x02),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct World {
@@ -99,6 +118,26 @@ mod tests {
     fn factory_fuses_pass_and_a_bad_one_is_a_fault() {
         assert_eq!(World::NORMAL.faults(), Faults::NONE);
         assert!(World::NORMAL.with_bad_fuse().faults().fuses);
+    }
+
+    #[test]
+    fn the_bad_fuses_are_each_wrong_alone_and_cover_every_byte_that_can_be() {
+        let mut covered = [0u8; FUSE_BYTES];
+        for (addr, value) in BAD_FUSES {
+            let at = addr - reg::FUSE_WDTCFG;
+            let mut world = World::NORMAL;
+            world.fuses[at] = value;
+            assert!(world.faults().fuses, "{addr:#06x} at {value:#04x}");
+            covered[at] |= value ^ FACTORY_FUSES[at];
+        }
+        for at in 0..FUSE_BYTES {
+            let wrong = (0..=u8::MAX).any(|value| {
+                let mut world = World::NORMAL;
+                world.fuses[at] = value;
+                world.faults().fuses
+            });
+            assert_eq!(wrong, covered[at] != 0, "byte {at}");
+        }
     }
 
     #[test]
