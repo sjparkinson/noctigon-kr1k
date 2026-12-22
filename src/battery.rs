@@ -72,6 +72,10 @@ pub const RECOVER_AT: u16 = 330;
 /// where a flat cell rests. Unmeasured.
 pub const CHARGED_AT: u16 = 360;
 
+/// Centivolts. The same for a cell that's only collapsed, and only once.
+/// Unmeasured.
+pub const RESTED_AT: u16 = 330;
+
 /// Centivolts. The lowest VDD the 2.5 V DAC reference is specified at
 /// (DS40002413B table 38-18). The 1.024 V references want 2.5 V.
 const REFERENCE_MIN: u16 = 270;
@@ -96,6 +100,7 @@ const _: () = assert!(
 );
 const _: () = assert!(REFERENCE_MIN < OFF_BELOW);
 const _: () = assert!(OFF_BELOW < STEP_DOWN_BELOW && STEP_DOWN_BELOW < RECOVER_AT);
+const _: () = assert!(LIGHT_FROM < RESTED_AT && RESTED_AT < CHARGED_AT);
 const _: () = assert!(RECOVER_AT < CHARGED_AT && CHARGED_AT < *PLAUSIBLE.end());
 
 /// Samples under [`OFF_BELOW`] before it acts. Unmeasured.
@@ -161,8 +166,11 @@ pub struct Protection {
     sagging: u8,
     /// Implausible samples in a row.
     implausible: u8,
-    /// Turned off or kept off for a flat cell, and not yet read as charged.
-    flat: bool,
+    /// Turned off or kept off for a flat cell, until it reads this with the
+    /// light off. Zero for a good one.
+    flat_until: u16,
+    /// Collapsed since it last read as charged after going flat.
+    collapsed: bool,
     /// The last reading with the light off was under [`LIGHT_FROM`].
     weak: bool,
     ceiling: Ceiling,
@@ -186,7 +194,8 @@ impl Protection {
             high_samples: 0,
             sagging: 0,
             implausible: 0,
-            flat: false,
+            flat_until: 0,
+            collapsed: false,
             weak: false,
             ceiling: Ceiling::new(DOWN_EVERY, UP_EVERY),
             rested: 0,
@@ -200,7 +209,7 @@ impl Protection {
 
     #[must_use]
     pub const fn flat(&self) -> bool {
-        self.flat
+        self.flat_until != 0
     }
 
     /// A plausible reading with the light off.
@@ -210,7 +219,9 @@ impl Protection {
 
     /// The light's asked on. A weak cell is flat instead.
     pub const fn turn_on(&mut self) {
-        self.flat |= self.weak;
+        if self.weak {
+            self.flat_until = CHARGED_AT;
+        }
     }
 
     pub const fn tick(&mut self) -> u8 {
@@ -245,7 +256,8 @@ impl Protection {
     }
 
     /// One reading with the light on and the load settled. True is a
-    /// collapse, which latches `flat`.
+    /// collapse, which is flat. The first from over level 1 lets the cell light
+    /// again once it rests at [`RESTED_AT`], with half the ceiling.
     pub fn quick(&mut self, centivolts: u16, level: u8) -> bool {
         if !plausible(centivolts) {
             return false;
@@ -265,7 +277,13 @@ impl Protection {
             return false;
         }
         self.sagging = 0;
-        self.flat = true;
+        self.flat_until = if self.collapsed || self.flat() || level == 1 {
+            CHARGED_AT
+        } else {
+            RESTED_AT
+        };
+        self.collapsed = true;
+        self.ceiling.set((level / 2).max(1), 0);
         true
     }
 
@@ -295,15 +313,18 @@ impl Protection {
             return Verdict::Ceiling(ceiling);
         }
         self.implausible = 0;
-        if self.flat {
-            if level != 0 || centivolts < CHARGED_AT {
+        if self.flat() {
+            if level != 0 || centivolts < self.flat_until {
                 return Verdict::Ceiling(ceiling);
             }
-            self.flat = false;
+            self.flat_until = 0;
             self.filtered = 0;
             self.high_samples = 0;
-            self.ceiling = Ceiling::new(DOWN_EVERY, UP_EVERY);
-            ceiling = CEILING;
+            if centivolts >= CHARGED_AT {
+                self.collapsed = false;
+                self.ceiling = Ceiling::new(DOWN_EVERY, UP_EVERY);
+                ceiling = CEILING;
+            }
         }
         let voltage = self.filter(centivolts);
 
@@ -341,7 +362,7 @@ impl Protection {
         (self.low_samples, self.flat_samples) = (0, 0);
         let from = ceiling.min(level);
         if from == 1 {
-            self.flat = true;
+            self.flat_until = CHARGED_AT;
             return Verdict::Flat;
         }
         Verdict::Ceiling(from.saturating_sub(drop).max(1))
@@ -1009,17 +1030,75 @@ mod tests {
     }
 
     #[test]
-    fn a_collapse_is_flat_until_a_reading_with_the_light_off_says_its_charged() {
+    fn a_collapse_is_flat_until_a_reading_with_the_light_off_says_its_rested() {
+        let half = Verdict::Ceiling(CEILING / 2);
         let mut lvp = Protection::new();
         run(&mut lvp, 380, CEILING, secs(10));
         assert!(!lvp.quick(250, CEILING));
         assert!(lvp.quick(250, CEILING));
-        assert_eq!(lvp.sample(CHARGED_AT - 1, 0), NONE);
-        assert_eq!(lvp.sample(400, 1), NONE);
+        assert_eq!(lvp.sample(RESTED_AT - 1, 0), half);
+        assert_eq!(lvp.sample(400, 1), half);
         assert!(lvp.flat());
-        assert_eq!(lvp.sample(CHARGED_AT, 0), NONE);
+        assert_eq!(lvp.sample(RESTED_AT, 0), half);
         assert!(!lvp.flat());
-        assert_eq!(lvp.ceiling(), CEILING);
+        assert_eq!(lvp.ceiling(), CEILING / 2);
+    }
+
+    #[test]
+    fn a_second_collapse_is_flat_until_its_charged_and_that_starts_the_count_again() {
+        let mut lvp = Protection::new();
+        for _ in 0..3 {
+            assert!(!lvp.quick(250, 100));
+            assert!(lvp.quick(250, 100));
+            lvp.sample(RESTED_AT, 0);
+            assert!(!lvp.flat());
+            assert!(!lvp.quick(250, 50));
+            assert!(lvp.quick(250, 50));
+            assert_eq!(lvp.sample(CHARGED_AT - 1, 0), Verdict::Ceiling(25));
+            assert!(lvp.flat());
+            assert_eq!(lvp.sample(CHARGED_AT, 0), NONE);
+            assert!(!lvp.flat());
+            assert_eq!(lvp.ceiling(), CEILING);
+        }
+    }
+
+    #[test]
+    fn a_collapse_at_level_1_or_on_the_reading_that_fades_to_flat_is_until_charged() {
+        for faded in [false, true] {
+            let mut lvp = Protection::new();
+            if faded {
+                assert!(run(&mut lvp, 280, 1, secs(10)).contains(&Verdict::Flat));
+            }
+            let level = if faded { 2 } else { 1 };
+            assert!(!lvp.quick(270, level));
+            assert!(lvp.quick(270, level));
+            lvp.sample(CHARGED_AT - 1, 0);
+            assert!(lvp.flat(), "{faded}");
+            lvp.sample(CHARGED_AT, 0);
+            assert!(!lvp.flat(), "{faded}");
+        }
+    }
+
+    #[test]
+    fn a_collapse_then_a_fade_to_flat_or_a_weak_press_is_flat_until_its_charged() {
+        for weak in [false, true] {
+            let mut lvp = Protection::new();
+            assert!(!lvp.quick(250, 100));
+            assert!(lvp.quick(250, 100));
+            lvp.sample(RESTED_AT, 0);
+            assert!(!lvp.flat());
+            if weak {
+                lvp.unloaded(LIGHT_FROM - 1);
+                lvp.turn_on();
+            } else {
+                assert!(run(&mut lvp, 280, 1, secs(10)).contains(&Verdict::Flat));
+            }
+            assert!(lvp.flat(), "{weak}");
+            lvp.sample(CHARGED_AT - 1, 0);
+            assert!(lvp.flat(), "{weak}");
+            lvp.sample(CHARGED_AT, 0);
+            assert!(!lvp.flat(), "{weak}");
+        }
     }
 
     #[test]

@@ -605,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn a_collapsed_cell_stays_off_until_it_reads_as_charged() {
+    fn a_collapsed_cell_stays_off_until_it_reads_as_rested() {
         let mut run = Run::new();
         run.ui = CEILING;
         run.secs(2);
@@ -616,15 +616,15 @@ mod tests {
         run.ui = CEILING;
         assert_eq!(run.ticks(1), 0);
         assert_eq!(run.offs, 2);
-        run.adc.voltage = voltage_reading(battery::CHARGED_AT - 1);
+        run.adc.voltage = voltage_reading(battery::RESTED_AT - 1);
         run.secs(10);
         assert_eq!(run.limits.health(), Health::Flat);
-        run.adc.voltage = voltage_reading(battery::CHARGED_AT);
+        run.adc.voltage = voltage_reading(battery::RESTED_AT);
         run.ticks(u32::from(CYCLE_TICKS));
         assert_eq!(run.limits.health(), Health::Good);
         run.ui = 50;
         assert_eq!(run.ticks(1), 50);
-        assert_eq!(run.limits.ceilings().0, CEILING);
+        assert_eq!(run.limits.ceilings().0, (CEILING - 1) / 2);
     }
 
     #[test]

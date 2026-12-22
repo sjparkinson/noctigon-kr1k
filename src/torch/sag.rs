@@ -5,7 +5,7 @@
 extern crate std;
 
 use super::*;
-use crate::battery::{COLLAPSE_BELOW, LIGHT_FROM, OFF_BELOW, RECOVER_AT};
+use crate::battery::{COLLAPSE_BELOW, LIGHT_FROM, OFF_BELOW, RECOVER_AT, RESTED_AT};
 use crate::ramp::{CEILING, TOP};
 use crate::testing::{Rig, Rng, Scene};
 use crate::ui::FLOOR;
@@ -276,6 +276,59 @@ fn a_cell_that_dies_with_the_light_on_ends_off() {
             run.ticks(true, SECOND);
             assert_eq!(run.rig.level(), 0, "{what}: lit again");
         }
+    }
+}
+
+/// A cell at the top whose resistance jumps to a level it collapses at.
+fn collapsed(centivolts: u16) -> Run {
+    let mut run = Run::new(Cell::new(centivolts, 30));
+    run.ramp(0).ticks(false, 2 * SECOND);
+    assert!(run.rig.level() > 100, "{centivolts} cV");
+    run.cell.ohms = 0.12;
+    run.ticks(false, SECOND);
+    assert_eq!(run.rig.level(), 0, "{centivolts} cV: no collapse");
+    assert!(run.longest_low() <= 5, "{centivolts} cV");
+    run
+}
+
+#[test]
+fn a_cell_that_collapses_but_rests_well_lights_again_and_holds_what_it_can() {
+    for centivolts in (RESTED_AT..=360).step_by(5) {
+        let mut run = collapsed(centivolts);
+        run.ticks(true, SECOND);
+        assert_eq!(run.rig.level(), FLOOR, "{centivolts} cV: refused the floor");
+        run.levels.clear();
+        run.ticks(false, SECOND).ticks(true, 3 * SECOND);
+        run.ticks(false, 120 * SECOND);
+        assert!(!run.went_dark(), "{centivolts} cV: went dark again");
+        assert!(run.rig.level() > FLOOR, "{centivolts} cV");
+    }
+}
+
+#[test]
+fn a_cell_that_collapses_and_rests_lower_stays_off() {
+    for centivolts in (310..RESTED_AT).step_by(5) {
+        let mut run = collapsed(centivolts);
+        for _ in 0..5 {
+            run.ticks(false, SECOND).ticks(true, SECOND);
+            assert_eq!(run.rig.level(), 0, "{centivolts} cV");
+        }
+    }
+}
+
+#[test]
+fn a_cell_that_keeps_collapsing_gets_two_goes() {
+    let mut run = collapsed(350);
+    run.cell.ohms = 0.03;
+    run.click();
+    assert!(run.rig.level() > 0);
+    run.cell.ohms = 2.0;
+    run.ticks(false, SECOND);
+    assert_eq!(run.rig.level(), 0);
+    run.cell.ohms = 0.03;
+    for _ in 0..5 {
+        run.ticks(false, SECOND).ticks(true, SECOND);
+        assert_eq!(run.rig.level(), 0);
     }
 }
 
