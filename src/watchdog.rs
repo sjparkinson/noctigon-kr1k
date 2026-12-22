@@ -102,8 +102,9 @@ pub const FEED_SLOW_TICKS: u8 = 4;
 /// In WDT clocks, with no window. `hw::set_watchdog` sets `WDT.CTRLA.PERIOD` to match.
 pub const REST_CLOCKS: u16 = 8192;
 
-/// The most a pass may take, in WDT clocks, which is `cargo xtask hex`'s budget.
-const PASS_CLOCKS: u16 = CLOCKS_PER_TICK / 4;
+/// The most a pass is taken to need, in WDT clocks. The longest one simulated
+/// is about a quarter of a tick, and nobody has measured one.
+const PASS_CLOCKS: u16 = CLOCKS_PER_TICK / 2;
 
 /// WDT clocks a write to `WDT.CTRLA` is taken to need to sync. The datasheet
 /// only gives `wdr`'s, two to three (§22.3.6), so this is likely, not stated.
