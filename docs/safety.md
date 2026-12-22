@@ -22,7 +22,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Cover.** `hw::set_output` zeroes DAC0 and resets its reference at every turn-off, and `write16` lands a code whole.
 
-**Unproven.** Seen, as a ramp that looked right both ways, though not its top. No current is measured, and the path gains in `ramp` are estimates.
+**Unproven.** Seen, as a ramp that looked right both ways, though not its top. A wrong code that's put right within a pass is simulator only. No current is measured, and the path gains in `ramp` are estimates.
 
 ### H3. The power paths
 
@@ -38,7 +38,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Cover.** A window watchdog (`hw::start_watchdog`, `watchdog::Pacer`) resets the chip, and that boot is a fault (`selftest::hung`). If the 32 kHz oscillator stops, `hw::wait_for_tick` times out off the main clock and `main` calls `hw::halt`.
 
-**Unproven.** Simulator. A night at rest with no bite was seen on a build older than the 1 Hz rest, and no long rest is recorded on the build that has it. The datasheet gives the 32 kHz oscillator no accuracy, so the margins rest on a guess.
+**Unproven.** Simulator, which doesn't model the reset itself, only a start with its flag set. A night at rest with no bite was seen on a build older than the 1 Hz rest, and no long rest is recorded on the build that has it. The datasheet gives the 32 kHz oscillator no accuracy, so the margins rest on a guess.
 
 ### H5. Over-discharge of an unprotected 21700 at high current
 
@@ -86,7 +86,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Cover.** `selftest::Fuses::ok` checks the fields the firmware relies on, and a failure is a fault. Nothing in this repo writes a fuse.
 
-**Unproven.** Simulator, with this torch's bytes, which are factory defaults and pass. Whether other KR1Ks match is unknown.
+**Unproven.** Simulator, with this torch's bytes, which are factory defaults and pass, and with each field `Fuses::ok` checks wrong in turn. The simulator doesn't model what a wrong fuse does to the chip. Whether other KR1Ks match is unknown.
 
 ### H11. Losing UPDI or the chip while programming
 
@@ -118,7 +118,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Cover.** Every unused vector goes to `__unhandled_interrupt` in `src/avr/rt.rs` and on into `hw::halt`, which `cargo xtask hex` checks.
 
-**Unproven.** Simulator. Whether a pending interrupt that can't be taken wakes `halt`'s sleep is unknown.
+**Unproven.** Simulator, with the light on, in the middle of an aux update and with PD4's flag up. Whether a pending interrupt that can't be taken wakes `halt`'s sleep is unknown.
 
 ### H15. A dead or garbage ADC
 
