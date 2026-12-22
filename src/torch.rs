@@ -1267,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_that_collapses_goes_out_at_once_and_is_flat_until_it_reads_charged() {
+    fn a_cell_that_collapses_goes_out_at_once_and_is_flat_until_it_reads_rested() {
         let mut torch = Rig::default();
         at_the_top(&mut torch);
         torch.adc.voltage = voltage_reading(battery::COLLAPSE_BELOW - 1);
@@ -1288,9 +1288,19 @@ mod tests {
         click(&mut torch);
         assert_eq!(torch.level(), 0);
         assert_eq!(torch.aux(), Aux::Yellow);
-        torch.adc.voltage = voltage_reading(battery::CHARGED_AT - 1);
+        torch.adc.voltage = voltage_reading(battery::RESTED_AT - 1);
         click(&mut torch);
         assert_eq!(torch.level(), 0);
+        torch.adc.voltage = voltage_reading(battery::RESTED_AT);
+        click(&mut torch);
+        assert_eq!(torch.level(), ON_LEVEL);
+        assert_eq!(torch.torch.limits.ceilings().0, (CEILING - 1) / 2);
+        torch.adc.voltage = voltage_reading(battery::COLLAPSE_BELOW - 1);
+        run(&mut torch, false, 6);
+        assert_eq!(torch.level(), 0);
+        torch.adc.voltage = voltage_reading(battery::CHARGED_AT - 1);
+        click(&mut torch);
+        assert_eq!(torch.level(), 0, "a second time, it's until charged");
         torch.adc.voltage = voltage_reading(battery::CHARGED_AT);
         click(&mut torch);
         assert_eq!(torch.level(), ON_LEVEL);
@@ -1889,6 +1899,10 @@ mod tests {
         sagging: u8,
         /// The last plausible reading with the light off was under 3.00 V.
         weak: bool,
+        /// Collapses since it last read 3.60 V after going flat.
+        collapses: u32,
+        /// What a flat cell has to read.
+        flat_until: u16,
     }
 
     impl Model {
@@ -1984,6 +1998,7 @@ mod tests {
         collapsed_mid_fade: u32,
         refused: u32,
         charged: u32,
+        rested: u32,
         went_blind: u32,
         clicked_off_mid_fade: u32,
         ignored_presses: u32,
@@ -2034,6 +2049,8 @@ mod tests {
             lit_for: 0,
             sagging: 0,
             weak: false,
+            collapses: 0,
+            flat_until: 0,
         };
         let start_up = pace == Pace::Slow && rng.next_u16().is_multiple_of(2);
         let (mut pressed, mut switch_left) = (start_up, 0);
@@ -2243,17 +2260,24 @@ mod tests {
                         level_before == 1 || collapsed || refused,
                         "flat from level {level_before}"
                     );
+                    let first = collapsed && model.collapses == 0 && level_before > 1;
+                    model.flat_until = if first { 330 } else { 360 };
+                    model.collapses += u32::from(collapsed);
                     seen.went_flat += u32::from(!collapsed && !refused);
                     seen.refused += u32::from(refused);
                 }
                 (Health::Flat, Health::Good) => {
-                    let volts = result.map(battery::centivolts);
+                    let volts = result.map_or(0, battery::centivolts);
                     check!(
                         t,
-                        volts.is_some_and(|v| v >= battery::CHARGED_AT && battery::plausible(v)),
-                        "charged by {volts:?}"
+                        volts >= model.flat_until && battery::plausible(volts),
+                        "good again at {volts} of {}",
+                        model.flat_until
                     );
-                    seen.charged += 1;
+                    let charged = volts >= 360;
+                    model.collapses *= u32::from(!charged);
+                    seen.charged += u32::from(charged);
+                    seen.rested += u32::from(!charged);
                 }
                 (Health::Good | Health::Flat, Health::Fault) => seen.went_blind += 1,
                 (Health::Fault, _) => check!(t, false, "a fault cleared to {health:?}"),
@@ -2458,6 +2482,7 @@ mod tests {
             ("collapsed", seen.collapsed),
             ("collapsed in a fault's fade", seen.collapsed_mid_fade),
             ("charged", seen.charged),
+            ("rested after a collapse", seen.rested),
             ("unable to read the cell", seen.went_blind),
             ("clicked off mid-fade", seen.clicked_off_mid_fade),
             ("pressed with the light kept out", seen.ignored_presses),

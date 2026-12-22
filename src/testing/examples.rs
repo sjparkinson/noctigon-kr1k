@@ -175,6 +175,32 @@ pub const EXAMPLES: &[Example] = &[
         Off,
     ),
     ex(
+        "A collapsed cell that rests under 3.30 V, 1C",
+        "1C 1H:3s cell:2.70V wait:250ms cell:3.20V wait:1s 1C",
+        Off,
+    ),
+    ex(
+        "A collapsed cell that rests at 3.30 V or more, 1C",
+        "1C 1H:3s cell:2.70V wait:250ms cell:3.40V wait:1s 1C",
+        Level(52),
+    ),
+    ex(
+        "A collapsed cell that rests at 3.30 V or more, 1H",
+        "1C 1H:3s cell:2.70V wait:250ms cell:3.40V wait:1s 1H",
+        Level(1),
+    ),
+    ex(
+        "A cell that's collapsed only gets half the ramp back at first",
+        "1C 1H:3s cell:2.70V wait:250ms cell:3.40V wait:1s 1C 1H:3s",
+        Level(74),
+    ),
+    ex(
+        "A cell that collapses twice and rests under 3.60 V, 1C",
+        "1C 1H:3s cell:2.70V wait:250ms cell:3.40V wait:1s 1C cell:2.70V wait:250ms \
+         cell:3.40V wait:1s 1C",
+        Off,
+    ),
+    ex(
         "A collapsed cell that rests at 3.60 V or more, 1C",
         "1C 1H:3s cell:2.70V wait:250ms cell:3.80V 1C",
         Level(52),
