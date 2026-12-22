@@ -846,7 +846,7 @@ fn try_mistakes(
 const COPIES: usize = 4;
 
 #[test]
-#[ignore = "builds the firmware once a mistake, which takes about twenty seconds"]
+#[ignore = "builds the firmware once a mistake, which can take a few minutes"]
 fn the_firmware_is_refused_with_any_one_mistake_in_it() {
     // Leaves `BUILT` built, and nothing writes it again while it's copied.
     let built = firmware_build(&root()).output().unwrap();

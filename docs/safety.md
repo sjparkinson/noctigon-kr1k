@@ -36,7 +36,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Hazard.** The loop stops with PC1 high.
 
-**Cover.** A window watchdog (`hw::start_watchdog`, `watchdog::Pacer`) resets the chip, and that boot is a fault (`selftest::hung`). If the 32 kHz oscillator stops, `hw::wait_for_tick` times out off the main clock and `main` calls `hw::halt`.
+**Cover.** A window watchdog (`hw::start_watchdog`, `watchdog::Pacer`) resets the chip, and that boot is a fault (`selftest::hung`). If the 32 kHz oscillator stops, `hw::wait_for_tick` times out off the main clock and `main` calls `hw::halt`. With the light off, a sync that never finishes halts too (`hw::synced`).
 
 **Unproven.** Simulator, which doesn't model the reset itself, only a start with its flag set. A night at rest with no bite was seen on a build older than the 1 Hz rest, and no long rest is recorded on the build that has it. The datasheet gives the 32 kHz oscillator no accuracy, so the margins rest on a guess.
 
@@ -110,7 +110,7 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Cover.** `aw2016::Aw2016` puts the chip in standby whenever the aux are off, with CHGDIS set so CHRG can't wake it from there, and tries again on up to `aw2016::OFF_RETRIES` later ticks if that fails. `torch::Torch` puts out off's dim blue under `torch::AUX_DARK_BELOW`.
 
-**Unproven.** Seen, as dim blue when off, bright red in lockout and dark while lit. A bus that fails for every try leaves the aux as they were until the torch wants another colour, draining the cell if they were lit. Tail current is unmeasured, and the low-cell cut-off hasn't been seen to act.
+**Unproven.** Seen, as dim blue when off, bright red in lockout and dark while lit. A bus that fails for every try leaves the aux as they were until the torch wants another colour, draining the cell if they were lit, and so does a halt with the light off. Tail current is unmeasured, and the low-cell cut-off hasn't been seen to act.
 
 ### H14. A stray interrupt
 
