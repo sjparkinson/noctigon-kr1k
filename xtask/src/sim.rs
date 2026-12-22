@@ -250,7 +250,7 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
         (switch_stuck, "with the switch stuck down"),
         (vddio2_missing, "with VDDIO2 missing"),
     ];
-    let late_faults: [(FaultCheck, &str); 10] = [
+    let late_faults: [(FaultCheck, &str); 12] = [
         (cell_collapses, "with a collapsing cell"),
         (
             |sim, report| bad_bus(sim, Fault::Absent, report),
@@ -266,6 +266,14 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
         ),
         (vddio2_drops, "with VDDIO2 going while lit"),
         (vddio2_dips, "with VDDIO2 dipping for less than a tick"),
+        (
+            dead_oscillator_at_boot,
+            "with the 32 kHz oscillator dead from power-on",
+        ),
+        (
+            dead_oscillator_at_rest,
+            "with the 32 kHz oscillator dead when a rest ends",
+        ),
         (
             |sim, report| resting(sim, PitPhase::Aligned, report),
             "resting, the PIT aligned",
@@ -758,6 +766,53 @@ fn oscillator_stops(mut sim: Sim, report: &mut Report) -> Result<(), String> {
         }
     }
     // `hw::halt` is a call deeper than the loop.
+    report.stack = report.stack.max(sim.stack());
+    Ok(())
+}
+
+/// Instructions `hw::synced` may take to give up on a sync, a quarter of a
+/// second of them at one a clock.
+const SYNC_HALT_BUDGET: u64 = int::u64_from_u32(CLOCK_HZ) / 4;
+
+fn dead_oscillator_at_boot(mut sim: Sim, report: &mut Report) -> Result<(), String> {
+    sim.chip.osc32k_stopped = true;
+    halts_dark(&mut sim, report)
+}
+
+fn dead_oscillator_at_rest(mut sim: Sim, report: &mut Report) -> Result<(), String> {
+    let end = in_step(&mut sim, script("wait:12s")?, report)?;
+    ends_off(end)?;
+    if sim.chip.slow_ticks == 0 {
+        return Err("never rested on the slow PIT, so this checked nothing".into());
+    }
+    sim.chip.osc32k_stopped = true;
+    sim.chip.set_switch(true)?;
+    halts_dark(&mut sim, report)
+}
+
+fn halts_dark(sim: &mut Sim, report: &mut Report) -> Result<(), String> {
+    let from = sim.chip.now;
+    while !sim.chip.down {
+        sim.step()?;
+        if sim.chip.enabled_high() {
+            return Err("raises PC1 with the oscillator dead".into());
+        }
+        if sim.chip.since(from)? > SYNC_HALT_BUDGET {
+            return Err(format!(
+                "still running {SYNC_HALT_BUDGET} instructions on, waiting for a sync that \
+                 never comes"
+            ));
+        }
+    }
+    if !sim.chip.powering_down() {
+        return Err("stopped for good in idle, which leaves the main clock running".into());
+    }
+    let took = sim.chip.since(from)?;
+    if took / 10 < sim.chip.wdt_time(WDT_SYNC_CLOCKS) {
+        return Err(format!(
+            "gave up on a sync after {took} instructions, too few to be sure it's not just slow"
+        ));
+    }
     report.stack = report.stack.max(sim.stack());
     Ok(())
 }
@@ -2184,6 +2239,7 @@ impl Chip {
         }
         if let Some((value, at)) = self.wdt.pending
             && self.now >= at
+            && !self.osc32k_stopped
         {
             self.wdt_check()?;
             *self.io_mut(reg::WDT_CTRLA) = value;
@@ -2399,7 +2455,9 @@ impl Chip {
         } else {
             self.next_pit
         };
-        if let Some((_, at)) = self.wdt.pending {
+        if let Some((_, at)) = self.wdt.pending
+            && !self.osc32k_stopped
+        {
             self.next_event = self.next_event.min(at);
         }
     }
@@ -2520,6 +2578,10 @@ impl Chip {
         }
         if self.io(reg::ADC0_CTRLA) & ADC_ENABLE != 0 {
             return Err("powers down with ADC0 still enabled".into());
+        }
+        if self.osc32k_stopped {
+            // A sync that never finishes has nothing to wait for.
+            return Ok(());
         }
         if self.pit_busy > 0 {
             return Err(
@@ -3405,7 +3467,9 @@ impl Bus for Chip {
             reg::MVIO_INTFLAGS => Ok(self.vddio2_flags()),
             reg::RTC_PITSTATUS => {
                 let busy = self.pit_busy > 0;
-                self.pit_busy = self.pit_busy.saturating_sub(1);
+                if !self.osc32k_stopped {
+                    self.pit_busy = self.pit_busy.saturating_sub(1);
+                }
                 Ok(if busy { RTC_CTRLBUSY } else { 0 })
             }
             reg::RTC_PITINTFLAGS => Ok(if self.pit_flag { RTC_PI } else { 0 }),

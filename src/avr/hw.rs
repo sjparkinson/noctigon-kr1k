@@ -201,9 +201,23 @@ pub fn init() {
 /// since the datasheet doesn't say it finishes in power-down. The first
 /// period after a change is anything up to a whole one (section 26.5.2.2).
 pub fn set_pit(pit: Pit) {
-    while read(reg::RTC_PITSTATUS) & regs::RTC_CTRLBUSY != 0 {}
+    synced(reg::RTC_PITSTATUS, regs::RTC_CTRLBUSY);
     write(reg::RTC_PITCTRLA, pit_setting(pit));
-    while read(reg::RTC_PITSTATUS) & regs::RTC_CTRLBUSY != 0 {}
+    synced(reg::RTC_PITSTATUS, regs::RTC_CTRLBUSY);
+}
+
+/// Halts if the write never syncs, most likely with the 32 kHz oscillator dead.
+/// The budget is over 100 ms, where a sync likely takes 3 ms at most
+/// (`watchdog::SYNC_CLOCKS`) and the oscillator starts in 1 ms (table 38-10).
+#[inline(never)]
+fn synced(status: usize, busy: u8) {
+    let mut reads = u16::MAX;
+    while read(status) & busy != 0 {
+        let Some(left) = reads.checked_sub(1) else {
+            halt();
+        };
+        reads = left;
+    }
 }
 
 pub fn init_pins() {
@@ -410,9 +424,9 @@ pub fn set_watchdog(setting: Setting) {
     protected_write(reg::WDT_CTRLA, watchdog_setting(setting));
 }
 
-/// Never ends if the 32 kHz oscillator is dead. The light's always off here.
+/// The light's always off here.
 pub fn watchdog_synced() {
-    while read(reg::WDT_STATUS) & regs::WDT_SYNCBUSY != 0 {}
+    synced(reg::WDT_STATUS, regs::WDT_SYNCBUSY);
 }
 
 pub fn feed_watchdog() {
