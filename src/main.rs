@@ -70,7 +70,7 @@ extern "C" fn main() -> ! {
         }
 
         // The aux before the output, so they go dark before the light comes
-        // on. A step that fails is never retried.
+        // on. A step that fails is only retried for Off, on a later tick.
         if let Some(update) = aux.step(torch.aux())
             && !hw::set_aux(update)
         {

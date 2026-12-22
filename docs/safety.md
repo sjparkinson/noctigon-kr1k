@@ -108,9 +108,9 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Hazard.** The AW2016 is likely on the cell rail, so it and the aux drain a stored cell.
 
-**Cover.** `aw2016::Aw2016` puts the chip in standby whenever the aux are off, with CHGDIS set so CHRG can't wake it from there, and `torch::Torch` puts out off's dim blue under `torch::AUX_DARK_BELOW`.
+**Cover.** `aw2016::Aw2016` puts the chip in standby whenever the aux are off, with CHGDIS set so CHRG can't wake it from there, and tries again on up to `aw2016::OFF_RETRIES` later ticks if that fails. `torch::Torch` puts out off's dim blue under `torch::AUX_DARK_BELOW`.
 
-**Unproven.** Seen, as dim blue when off, bright red in lockout and dark while lit. Tail current is unmeasured, and the low-cell cut-off hasn't been seen to act.
+**Unproven.** Seen, as dim blue when off, bright red in lockout and dark while lit. A bus that fails for every try leaves the aux as they were until the torch wants another colour, draining the cell if they were lit. Tail current is unmeasured, and the low-cell cut-off hasn't been seen to act.
 
 ### H14. A stray interrupt
 
@@ -156,9 +156,9 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Hazard.** TWI0's bus to the AW2016 fails, and a wait with no end would hang the loop with the light on.
 
-**Cover.** `hw::set_aux` counts every wait against one budget and turns the host off before it returns. A failed update isn't retried (`aw2016::Aw2016::failed`).
+**Cover.** `hw::set_aux` counts every wait against one budget and turns the host off before it returns. A failed colour isn't retried, and a failed Off is tried again on at most `aw2016::OFF_RETRIES` later ticks, one update a tick (`aw2016::Aw2016::failed`), so a dead bus can hold a tick up by one budget and never stops the light.
 
-**Unproven.** Seen with a working bus only. A dead bus is simulator only, and this board's pull-ups are unmeasured.
+**Unproven.** Seen with a working bus only. If the bus fails while the aux are lit, the main light still comes on, with them lit. A dead bus is simulator only, and this board's pull-ups are unmeasured.
 
 ### H20. A press read as more than one
 

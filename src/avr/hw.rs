@@ -460,7 +460,7 @@ pub fn fuses() -> Fuses {
     }
 }
 
-/// TWI0's host is on only inside this, and nothing is retried. Turning it on
+/// TWI0's host is on only inside this, which never retries. Turning it on
 /// leaves the bus state unknown, hence forcing idle (section 29.3.2.1.1).
 pub fn set_aux(update: Update) -> bool {
     write(reg::TWI0_MCTRLA, regs::TWI_ENABLE);

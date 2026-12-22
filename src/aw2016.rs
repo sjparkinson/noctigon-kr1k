@@ -187,7 +187,13 @@ enum State {
 pub struct Aw2016 {
     state: State,
     want: Aux,
+    /// Left of [`OFF_RETRIES`] until the colour changes.
+    retries: u8,
 }
+
+/// Aux left lit by a failed update drain a stored cell, where a colour that
+/// never shows does no harm. How often this bus fails is unmeasured, so a guess.
+pub const OFF_RETRIES: u8 = 3;
 
 impl Default for Aw2016 {
     fn default() -> Self {
@@ -201,12 +207,16 @@ impl Aw2016 {
         Self {
             state: State::Unknown,
             want: Aux::Off,
+            retries: OFF_RETRIES,
         }
     }
 
     /// At most one step a tick. Send the transfers before the driver's output
     /// changes, so the aux go dark before the light comes on.
     pub fn step(&mut self, want: Aux) -> Option<Update> {
+        if want != self.want {
+            self.retries = OFF_RETRIES;
+        }
         self.want = want;
         let (update, next) = match (self.state, want) {
             (State::Failed(gave_up), _) if gave_up == want => return None,
@@ -233,10 +243,17 @@ impl Aw2016 {
         }
     }
 
-    /// Gives the last step's colour up. Nothing is retried, and nothing more
-    /// goes to the chip until the torch wants another colour.
+    /// Off starts again from the reset on the next tick, [`OFF_RETRIES`] times
+    /// at most. Then, and for a colour at once, nothing more goes to the chip
+    /// until the torch wants another.
     pub const fn failed(&mut self) {
-        self.state = State::Failed(self.want);
+        self.state = match (self.want, self.retries.checked_sub(1)) {
+            (Aux::Off, Some(left)) => {
+                self.retries = left;
+                State::Unknown
+            }
+            (colour, _) => State::Failed(colour),
+        };
     }
 
     #[cfg(test)]
@@ -333,6 +350,7 @@ mod tests {
                 let aw = Aw2016 {
                     state,
                     want: Aux::Off,
+                    retries: OFF_RETRIES,
                 };
                 let mut next = aw;
                 assert_eq!(
@@ -474,6 +492,46 @@ mod tests {
         aw.failed();
         assert_eq!(aw.step(Aux::Red), None);
         assert_eq!(aw.step(Aux::Yellow), Some(FROM_UNKNOWN));
+    }
+
+    #[test]
+    fn off_is_tried_a_few_times_then_given_up_until_the_colour_changes() {
+        let mut aw = Aw2016::new();
+        settle(&mut aw, &mut Chip::new(), Aux::Blue);
+        for round in 0..2 {
+            let first = if round == 0 { STANDBY } else { FROM_UNKNOWN };
+            assert_eq!(aw.step(Aux::Off), Some(first));
+            for _ in 0..OFF_RETRIES {
+                aw.failed();
+                assert!(!aw.settled(Aux::Off), "the slow PIT waits for the retry");
+                assert_eq!(aw.step(Aux::Off), Some(FROM_UNKNOWN));
+            }
+            aw.failed();
+            assert!(aw.settled(Aux::Off));
+            assert_eq!(aw.step(Aux::Off), None);
+            aw.step(Aux::Blue);
+            aw.failed();
+        }
+    }
+
+    #[test]
+    fn a_failure_on_any_step_to_off_still_ends_in_standby() {
+        for failing in 0..3 {
+            let mut aw = Aw2016::new();
+            let mut chip = Chip::new();
+            settle(&mut aw, &mut chip, Aux::Blue);
+            for tick in 0..=failing {
+                let update = aw.step(Aux::Off);
+                if tick == 0 || tick == failing {
+                    aw.failed();
+                } else {
+                    chip.send(update.unwrap());
+                }
+            }
+            settle(&mut aw, &mut chip, Aux::Off);
+            assert_eq!(chip.regs[usize::from(GCR1)], CHGDIS);
+            assert_eq!(chip.regs[usize::from(LCTR)], 0);
+        }
     }
 
     #[test]
