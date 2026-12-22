@@ -32,11 +32,17 @@ pub const FULL_SCALE: u16 = 4 * 4095;
 
 /// Each channel reads four times a second, which `battery` and `thermal` expect.
 pub const CYCLE_TICKS: u8 = 16;
-const TEMPERATURE_AT: u8 = CYCLE_TICKS / 2;
 /// A check of the cell at rest never gets this far, on purpose.
-const GROUND_AT: u8 = TEMPERATURE_AT + READING_STEP + 1;
+const GROUND_AT: u8 = 6;
+const GROUND_END: u8 = GROUND_AT + TURN_TICKS;
+const TEMPERATURE_AT: u8 = CYCLE_TICKS - TURN_TICKS;
 
-const _: () = assert!(GROUND_AT + READING_STEP < CYCLE_TICKS);
+/// The first conversion of a turn is thrown away. The datasheet doesn't ask for
+/// that, only gives settling times (DS40002413B tables 38-25 and 38-18), and
+/// the stock firmware does it too.
+const TURN_TICKS: u8 = 2;
+
+const _: () = assert!(TURN_TICKS < GROUND_AT && GROUND_END + TURN_TICKS < TEMPERATURE_AT);
 
 /// In counts of four accumulated conversions. Three times the ±5 `LSb` offset
 /// error in DS40002413B table 38-24, since figure 39-112 has it growing as
@@ -74,21 +80,28 @@ impl Ground {
         self.misses = 0;
     }
 }
-/// The first conversion of a turn is thrown away. The datasheet doesn't ask for
-/// that, only gives settling times (DS40002413B tables 38-25 and 38-18), and
-/// the stock firmware does it too.
-const READING_STEP: u8 = 2;
 
 const _: () = assert!(CYCLE_TICKS.is_power_of_two());
 
-/// The longest the cell goes unread with the light on, in ticks.
-pub const UNREAD_TICKS: u8 = CYCLE_TICKS - TEMPERATURE_AT + READING_STEP;
+/// The longest the cell goes unread with the light on, in ticks. Another
+/// channel's turn, then the first of the cell's own.
+pub const UNREAD_TICKS: u8 = TURN_TICKS + 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct Schedule {
     phase: u8,
-    temperature: bool,
-    quick: bool,
+    /// What the ADC's set up for.
+    channel: Option<Channel>,
+    /// What the conversion started last tick is for.
+    due: Option<Due>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Due {
+    Voltage,
+    Quick,
+    Temperature,
+    Ground,
 }
 
 impl Schedule {
@@ -96,8 +109,8 @@ impl Schedule {
     pub const fn new() -> Self {
         Self {
             phase: 0,
-            temperature: false,
-            quick: false,
+            channel: None,
+            due: None,
         }
     }
 
@@ -109,41 +122,31 @@ impl Schedule {
         let phase = self.phase;
         self.phase = phase.wrapping_add(1) & (CYCLE_TICKS - 1);
         let raw = result.unwrap_or(0);
-        let quick = self.quick.then_some(Reading::Quick(raw));
-        self.quick = false;
-        let (channel, step) = match (
-            phase.checked_sub(GROUND_AT),
-            phase.checked_sub(TEMPERATURE_AT),
-        ) {
-            (Some(step), _) => (Channel::Ground, step),
-            (None, Some(step)) => (Channel::Temperature, step),
-            (None, None) => (Channel::Voltage, phase),
-        };
-        if step == 0 && channel == Channel::Temperature {
-            self.temperature = lit;
-        }
-        if channel == Channel::Temperature && !self.temperature {
-            return (quick, None);
-        }
-        let convert = |setup| Some(Convert { channel, setup });
-        let (reading, start) = match step {
-            0 => (None, convert(true)),
-            1 => (None, convert(false)),
-            READING_STEP => {
-                let reading = match channel {
-                    Channel::Voltage => Reading::Voltage(raw),
-                    Channel::Temperature => Reading::Temperature(raw),
-                    Channel::Ground => Reading::Ground(raw),
-                };
-                (Some(reading), None)
+        let reading = self.due.take().map(|due| match due {
+            Due::Voltage => Reading::Voltage(raw),
+            Due::Quick => Reading::Quick(raw),
+            Due::Temperature => Reading::Temperature(raw),
+            Due::Ground => Reading::Ground(raw),
+        });
+        let (channel, due, wanted) = match phase {
+            ..TURN_TICKS => (Channel::Voltage, Due::Voltage, true),
+            GROUND_AT..GROUND_END => (Channel::Ground, Due::Ground, true),
+            TEMPERATURE_AT.. => {
+                let begun = self.channel == Some(Channel::Temperature);
+                let wanted = begun || (lit && phase == TEMPERATURE_AT);
+                (Channel::Temperature, Due::Temperature, wanted)
             }
-            _ => (None, None),
+            _ => (Channel::Voltage, Due::Quick, lit),
         };
-        if channel == Channel::Voltage && step >= READING_STEP && lit {
-            self.quick = true;
-            return (reading.or(quick), convert(false));
+        if !wanted {
+            return (reading, None);
         }
-        (reading.or(quick), start)
+        let setup = phase == 0 || self.channel != Some(channel);
+        self.channel = Some(channel);
+        if !setup {
+            self.due = Some(due);
+        }
+        (reading, Some(Convert { channel, setup }))
     }
 }
 
@@ -173,9 +176,9 @@ mod tests {
         expected[0].1 = Some(convert(Channel::Voltage, true));
         expected[1].1 = Some(convert(Channel::Voltage, false));
         expected[2].0 = Some(Reading::Voltage(7));
-        expected[11].1 = Some(convert(Channel::Ground, true));
-        expected[12].1 = Some(convert(Channel::Ground, false));
-        expected[13].0 = Some(Reading::Ground(7));
+        expected[6].1 = Some(convert(Channel::Ground, true));
+        expected[7].1 = Some(convert(Channel::Ground, false));
+        expected[8].0 = Some(Reading::Ground(7));
         expected
     }
 
@@ -203,7 +206,7 @@ mod tests {
             let ticks = run(&mut schedule, 64, Some(7), lit);
             for round in ticks.chunks(16) {
                 assert_eq!(
-                    round[11].1,
+                    round[6].1,
                     Some(convert(Channel::Ground, true)),
                     "lit: {lit}"
                 );
@@ -217,20 +220,28 @@ mod tests {
     }
 
     #[test]
-    fn lit_it_reads_the_voltage_every_tick_then_the_temperature() {
+    fn lit_the_voltage_has_every_tick_the_ground_and_the_temperature_dont() {
         let mut schedule = Schedule::new();
-        let ticks = run(&mut schedule, 16, Some(7), true);
+        let ticks = run(&mut schedule, 32, Some(7), true);
         let mut expected = dark_round();
-        for (_, start) in &mut expected[2..8] {
+        for (_, start) in &mut expected[2..6] {
             *start = Some(convert(Channel::Voltage, false));
         }
-        for (reading, _) in &mut expected[3..9] {
+        for (reading, _) in &mut expected[3..7] {
             *reading = Some(Reading::Quick(7));
         }
-        expected[8].1 = Some(convert(Channel::Temperature, true));
-        expected[9].1 = Some(convert(Channel::Temperature, false));
-        expected[10].0 = Some(Reading::Temperature(7));
-        assert_eq!(ticks, expected);
+        expected[8].1 = Some(convert(Channel::Voltage, true));
+        for (_, start) in &mut expected[9..14] {
+            *start = Some(convert(Channel::Voltage, false));
+        }
+        for (reading, _) in &mut expected[10..15] {
+            *reading = Some(Reading::Quick(7));
+        }
+        expected[14].1 = Some(convert(Channel::Temperature, true));
+        expected[15].1 = Some(convert(Channel::Temperature, false));
+        assert_eq!(ticks[..16], expected);
+        expected[0].0 = Some(Reading::Temperature(7));
+        assert_eq!(ticks[16..], expected);
     }
 
     #[test]
@@ -246,8 +257,7 @@ mod tests {
                     .map(|(tick, _)| tick)
                     .collect()
             };
-            let every_16_from =
-                |at: usize| -> Vec<usize> { (0..10).map(|n| at + 16 * n).collect() };
+            let every_16_from = |at: usize| -> Vec<usize> { (at..160).step_by(16).collect() };
             assert_eq!(
                 due(|r| matches!(r, Reading::Voltage(_))),
                 every_16_from(2),
@@ -255,14 +265,14 @@ mod tests {
             );
             assert_eq!(
                 due(|r| matches!(r, Reading::Ground(_))),
-                every_16_from(13),
+                every_16_from(8),
                 "lit: {lit}"
             );
             let temperatures = due(|r| matches!(r, Reading::Temperature(_)));
             let quick = due(|r| matches!(r, Reading::Quick(_)));
             if lit {
-                assert_eq!(temperatures, every_16_from(10));
-                assert_eq!(quick.len(), 6 * 10);
+                assert_eq!(temperatures, every_16_from(16));
+                assert_eq!(quick.len(), 9 * 10);
             } else {
                 assert_eq!((temperatures, quick), (Vec::new(), Vec::new()));
             }
@@ -270,28 +280,28 @@ mod tests {
     }
 
     #[test]
-    fn lit_the_cell_goes_unread_for_ten_ticks_in_every_sixteen() {
+    fn lit_the_cell_never_goes_unread_for_more_than_four_ticks() {
         let mut schedule = Schedule::new();
         let ticks = run(&mut schedule, 160, Some(1), true);
         let read: Vec<usize> = (1..ticks.len())
             .filter(|&tick| matches!(ticks[tick].0, Some(Reading::Voltage(_) | Reading::Quick(_))))
             .map(|tick| tick - 1)
             .collect();
-        assert_eq!(read[..7], [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(read[..11], [1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 17]);
         let longest = read.windows(2).map(|pair| pair[1] - pair[0]).max();
         assert_eq!(longest, Some(usize::from(UNREAD_TICKS)));
-        assert_eq!(UNREAD_TICKS, 10);
+        assert_eq!(UNREAD_TICKS, 4);
     }
 
     #[test]
     fn quick_readings_stop_with_the_light_and_one_already_started_comes_back() {
-        for out_at in 3..9 {
+        for out_at in (3..7).chain(10..15) {
             let mut schedule = Schedule::new();
             let lit = run(&mut schedule, out_at, Some(7), true);
             assert_eq!(lit[out_at - 1].1, Some(convert(Channel::Voltage, false)));
             assert_eq!(
                 schedule.tick(Some(9), false),
-                (Some(Reading::Quick(9)), None),
+                (Some(Reading::Quick(9)), dark_round()[out_at].1),
                 "out at {out_at}"
             );
             let rest = run(&mut schedule, 15 - out_at, Some(7), false);
@@ -306,15 +316,21 @@ mod tests {
             run(&mut schedule, on_at, Some(7), false);
             let lit = run(&mut schedule, 16 - on_at, Some(7), true);
             for (phase, (reading, start)) in (on_at..16).zip(&lit) {
-                let quick = (on_at + 1..=8).contains(&phase);
-                let voltage = (phase < 8).then_some(Channel::Voltage);
+                let turn = (2..6).contains(&phase) || (8..14).contains(&phase);
+                // Ground's turn leaves the ADC set up for it until the next.
+                let setup = turn && phase == on_at.max(8);
+                let quick = match phase - 1 {
+                    2..6 => phase > on_at,
+                    8..14 => phase - 1 > on_at.max(8),
+                    _ => false,
+                };
                 assert_eq!(
                     (
                         matches!(reading, Some(Reading::Quick(7))),
                         start.map(|c| c.channel).filter(|&c| c == Channel::Voltage),
                         start.is_some_and(|c| c.setup && c.channel == Channel::Voltage),
                     ),
-                    (quick, voltage, false),
+                    (quick, turn.then_some(Channel::Voltage), setup),
                     "on at {on_at}, phase {phase}"
                 );
             }
@@ -346,7 +362,7 @@ mod tests {
     #[test]
     fn decides_on_the_temperature_at_the_start_of_its_turn() {
         let mut schedule = Schedule::new();
-        run(&mut schedule, 8, Some(1), false);
+        run(&mut schedule, 14, Some(1), false);
         assert_eq!(
             schedule.tick(Some(1), true),
             (None, Some(convert(Channel::Temperature, true)))
@@ -357,7 +373,10 @@ mod tests {
         );
         assert_eq!(
             schedule.tick(Some(1), false),
-            (Some(Reading::Temperature(1)), None)
+            (
+                Some(Reading::Temperature(1)),
+                Some(convert(Channel::Voltage, true))
+            )
         );
         run(&mut schedule, 13, Some(1), false);
         assert_eq!(schedule.tick(Some(1), false), (None, None));
@@ -377,7 +396,12 @@ mod tests {
         let round = [Channel::Voltage, Channel::Ground];
         assert_eq!(setups(&off), round.repeat(4));
         let on = run(&mut schedule, 64, Some(1), true);
-        let round = [Channel::Voltage, Channel::Temperature, Channel::Ground];
+        let round = [
+            Channel::Voltage,
+            Channel::Ground,
+            Channel::Voltage,
+            Channel::Temperature,
+        ];
         assert_eq!(setups(&on), round.repeat(4));
     }
 
@@ -396,17 +420,17 @@ mod tests {
         let mut readings = Vec::new();
         for tick in 0..160 {
             let phase = tick % 16;
-            let result = (![2, 10, 13].contains(&phase)).then_some(0x155);
+            let result = (![0, 2, 8].contains(&phase)).then_some(0x155);
             let (reading, _) = schedule.tick(result, true);
-            readings.push((phase, reading));
+            readings.push(reading);
         }
-        for (phase, reading) in readings {
-            match phase {
+        for (tick, reading) in readings.into_iter().enumerate() {
+            match tick % 16 {
                 2 => assert_eq!(reading, Some(Reading::Voltage(0))),
-                3..=8 => assert_eq!(reading, Some(Reading::Quick(0x155))),
-                10 => assert_eq!(reading, Some(Reading::Temperature(0))),
-                13 => assert_eq!(reading, Some(Reading::Ground(0))),
-                _ => assert_eq!(reading, None, "phase {phase}"),
+                3..=6 | 10..=14 => assert_eq!(reading, Some(Reading::Quick(0x155))),
+                8 => assert_eq!(reading, Some(Reading::Ground(0))),
+                0 if tick > 0 => assert_eq!(reading, Some(Reading::Temperature(0))),
+                phase => assert_eq!(reading, None, "phase {phase}"),
             }
         }
         let mut schedule = Schedule::new();
@@ -414,10 +438,10 @@ mod tests {
             let (reading, convert) = schedule.tick(Some(0x155), false);
             match tick % 16 {
                 2 => assert_eq!(reading, Some(Reading::Voltage(0x155))),
-                13 => assert_eq!(reading, Some(Reading::Ground(0x155))),
+                8 => assert_eq!(reading, Some(Reading::Ground(0x155))),
                 phase => assert_eq!(reading, None, "phase {phase}"),
             }
-            if (2..11).contains(&(tick % 16)) || tick % 16 >= 13 {
+            if (2..6).contains(&(tick % 16)) || tick % 16 >= 8 {
                 assert_eq!(convert, None, "tick {tick}");
             }
         }
@@ -469,10 +493,10 @@ mod tests {
     #[test]
     fn no_result_when_one_is_due_reads_as_zero() {
         let mut schedule = Schedule::new();
-        let ticks = run(&mut schedule, 16, None, true);
+        let ticks = run(&mut schedule, 17, None, true);
         assert_eq!(ticks[2].0, Some(Reading::Voltage(0)));
         assert_eq!(ticks[5].0, Some(Reading::Quick(0)));
-        assert_eq!(ticks[10].0, Some(Reading::Temperature(0)));
-        assert_eq!(ticks[13].0, Some(Reading::Ground(0)));
+        assert_eq!(ticks[16].0, Some(Reading::Temperature(0)));
+        assert_eq!(ticks[8].0, Some(Reading::Ground(0)));
     }
 }

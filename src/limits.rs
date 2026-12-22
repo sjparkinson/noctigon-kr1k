@@ -509,8 +509,8 @@ mod tests {
     const COLLAPSE_TICKS: usize = UNREAD_TICKS as usize + battery::COLLAPSE_READINGS as usize;
 
     #[test]
-    fn a_collapsing_cell_puts_the_light_out_within_twelve_ticks_wherever_in_the_round_it_falls() {
-        assert_eq!(COLLAPSE_TICKS, 12);
+    fn a_collapsing_cell_puts_the_light_out_within_six_ticks_wherever_in_the_round_it_falls() {
+        assert_eq!(COLLAPSE_TICKS, 6);
         let mut took = Vec::new();
         for at in 0..u32::from(CYCLE_TICKS) {
             let mut run = Run::new();
@@ -621,9 +621,9 @@ mod tests {
             took.push(lit);
         }
         // The third and fourth ticks' conversions at best. At worst the
-        // voltage's turn ends before two have counted, and the next round's do.
+        // voltage's turn ends before two have counted, and its next turn's do.
         assert_eq!(took.iter().min(), Some(&4));
-        assert_eq!(took.iter().max(), Some(&13), "{took:?}");
+        assert_eq!(took.iter().max(), Some(&7), "{took:?}");
     }
 
     #[test]

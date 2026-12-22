@@ -1273,7 +1273,7 @@ mod tests {
             torch.tick(false);
             ticks += 1;
         }
-        assert!(ticks <= 12, "{ticks} ticks");
+        assert!(ticks <= 6, "{ticks} ticks");
         assert_eq!(torch.level(), 0);
         assert_eq!(torch.output(), Output::OFF);
         assert_eq!(torch.ui.output_level(), 0, "the UI's off too");
@@ -1345,7 +1345,7 @@ mod tests {
 
     #[test]
     fn the_collapse_example_goes_out_with_no_fade() {
-        // The example's wait is 16 ticks, and a collapse takes up to 12.
+        // The example's wait is 16 ticks, and a collapse takes up to 6.
         let collapses = example("A cell that collapses");
         let mut levels = Vec::new();
         Rig::play_with(collapses.actions(), |rig, _| levels.push(rig.level()));
