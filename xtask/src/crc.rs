@@ -1,5 +1,5 @@
 //! The checksum CRCSCAN checks flash against: CRC-16/CCITT-FALSE, in the last
-//! two bytes of flash, high byte first (DS40002413A §30.3.2, table 30-1).
+//! two bytes of flash, high byte first (DS40002413B §30.3.2, table 30-1).
 //! Unconfirmed against a real chip.
 
 use crate::stamp::STAMP_LEN;

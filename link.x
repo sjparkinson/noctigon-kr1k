@@ -1,6 +1,6 @@
 /*
  * AVR ELF puts data space at 0x800000. Flash is mapped into data space at
- * 0x8000 (DS40002413A §11.3.2), so .rodata sits at 0x808000 and up and is
+ * 0x8000 (DS40002413B §11.3.2), so .rodata sits at 0x808000 and up and is
  * read with ordinary loads. With 32 KB of flash every FLMAP value shows all
  * of it (§11.5.2).
  */
