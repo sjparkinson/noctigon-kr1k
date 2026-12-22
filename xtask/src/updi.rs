@@ -296,7 +296,7 @@ impl<W: Wire> Programmer<W> {
     pub fn enter_progmode(&mut self) -> Result<()> {
         let status = self.ldcs(ASI_SYS_STATUS)?;
         if status & SYS_STATUS_LOCKSTATUS == 0 && status & SYS_STATUS_PROGSTART != 0 {
-            return Ok(());
+            return self.settle_nvm();
         }
 
         let mut frame = vec![SYNC, KEY | KEY_64];
@@ -451,14 +451,27 @@ impl<W: Wire> Programmer<W> {
 
     /// STATUS.ERROR is bits 6:4 (DS §11.5.3), where pymcuprog masks 0x30.
     fn wait_nvm(&mut self) -> Result<()> {
+        let status = self.wait_idle()?;
+        if status & NVM_ERROR != 0 {
+            return Err(nvm_error(status));
+        }
+        Ok(())
+    }
+
+    /// Clears a command and an error left behind (DS §11.5.1, §11.5.3). A
+    /// reset would too, but it could start a part-written image.
+    fn settle_nvm(&mut self) -> Result<()> {
+        self.wait_idle()?;
+        self.nvm_command(NVM_NO_COMMAND)?;
+        self.sts(map::NVMCTRL_STATUS, 0)
+    }
+
+    fn wait_idle(&mut self) -> Result<u8> {
         let start = self.wire.now();
         loop {
             let status = self.lds(map::NVMCTRL_STATUS)?;
-            if status & NVM_ERROR != 0 {
-                return Err(nvm_error(status));
-            }
             if status & (NVM_FBUSY | NVM_EEBUSY) == 0 {
-                return Ok(());
+                return Ok(status);
             }
             if self.wire.now().duration_since(start) >= NVM_TIMEOUT {
                 return Err("timed out waiting for the NVM controller".into());
@@ -1304,6 +1317,35 @@ pub(crate) mod tests {
         let waited = p.wire.elapsed.checked_sub(before).unwrap();
         assert!(waited >= PROGMODE_TIMEOUT, "gave up after {waited:?}");
         assert_eq!(p.wire.nvm_operations(), 0);
+    }
+
+    #[test]
+    fn a_session_that_stopped_part_way_does_not_fail_the_next_one() {
+        type Stop = fn(&mut Programmer<&mut Dd20>);
+
+        let (image, _) = images();
+        let stops: [(&str, Stop); 4] = [
+            ("in programming mode", |_| {}),
+            ("with a command selected", |p| {
+                p.nvm_command(NVM_FLASH_WRITE).unwrap();
+            }),
+            ("with an error up", |p| {
+                p.sts(map::UPDI_FLASH, 0x12).unwrap();
+            }),
+            ("mid-erase", |p| p.nvm_command(NVM_CHIP_ERASE).unwrap()),
+        ];
+        for (when, stop) in stops {
+            let mut dd = with_contents(Dd20::new());
+            dd.chip_erase_time = Duration::from_millis(50);
+            stop(&mut Programmer::connect_for_programming(&mut dd).unwrap());
+
+            let mut p = Programmer::connect_for_programming(&mut dd).unwrap();
+            p.erase_and_write_flash(&image)
+                .unwrap_or_else(|e| panic!("{when}: {e}"));
+            p.verify(map::UPDI_FLASH, &image).unwrap();
+            assert_eq!(dd.resets, 1, "{when}: the part-written image was started");
+            assert_eq!(dd.collisions + dd.lost_while_busy, 0, "{when}");
+        }
     }
 
     #[test]
