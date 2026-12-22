@@ -3476,10 +3476,11 @@ impl Bus for Chip {
             reg::VPORTD_DIR | reg::VPORTD_OUT => self.write_portd(a, value)?,
             reg::VPORTD_INTFLAGS => self.portd_flags &= !value,
             reg::MVIO_INTFLAGS => self.write_vddio2_flags(value),
+            reg::PORTF_PIN6CTRL if value == PORT_PULLUPEN => *self.io_mut(a) = value,
             _ if portf(a) => {
                 return Err(format!(
-                    "writes {value:#04x} to {}: PORTF is the reset pin and UPDI, which the \
-                     firmware leaves alone",
+                    "writes {value:#04x} to {}: PORTF is UPDI, which the firmware leaves alone, \
+                     and PF6, which only gets its pull-up",
                     name(a)
                 ));
             }
@@ -3925,6 +3926,18 @@ mod tests {
         let err = refused(&mut chip, reg::VPORTA_OUT, HELD_LOW);
         assert!(err.contains("setting PA1"), "{err}");
         assert_eq!(chip.io[reg::VPORTA_OUT], 0);
+    }
+
+    #[test]
+    fn pf6_gets_its_pull_up_and_nothing_else_on_portf_is_written() {
+        let mut chip = Chip::new(Vec::new());
+        poke(&mut chip, reg::PORTF_PIN6CTRL, PORT_PULLUPEN).unwrap();
+        for value in [0, PORT_PULLUPEN | ISC_BOTHEDGES, PORT_PULLUPEN | PORT_INVEN] {
+            assert!(refused(&mut chip, reg::PORTF_PIN6CTRL, value).contains("PORTF"));
+        }
+        for a in [reg::PORTF_PIN7CTRL, reg::PORTF_PINCTRLUPD, reg::PORTF_DIR] {
+            assert!(refused(&mut chip, a, PORT_PULLUPEN).contains("PORTF"));
+        }
     }
 
     #[test]

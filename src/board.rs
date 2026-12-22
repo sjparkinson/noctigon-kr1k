@@ -39,7 +39,8 @@ pub const AUX_RED: u8 = 1;
 pub const AUX_GREEN: u8 = 0;
 pub const AUX_BLUE: u8 = 2;
 
-/// PF6, the reset pin, left alone.
+/// PF6, the reset pin. An input with no pad, since the factory `RSTPINCFG`
+/// leaves reset off it.
 pub const RESET: u8 = 6;
 /// PF7, UPDI, left alone.
 pub const UPDI: u8 = 7;
