@@ -92,9 +92,9 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Hazard.** A fuse write that turns UPDI off, a high voltage on the pad, a slipped probe or a wrong pad order.
 
-**Cover.** `xtask/src/updi.rs` stores only to flash, EEPROM and the two NVMCTRL registers programming needs, checked before every store, so never to a fuse, a lock bit or the user row. It never writes a locked chip, and refuses the wrong signature. Only the plain 4.5 V kit goes on the pads, never a high-voltage programmer, recovery included (PF7 is rated to VDD + 0.3 V, table 38-1).
+**Cover.** `xtask/src/updi.rs` stores only to flash, EEPROM and the two NVMCTRL registers programming needs, checked before every store, so never to a fuse, a lock bit or the user row. It never writes a locked chip, and refuses the wrong signature. A write or verify that fails erases flash again before the chip restarts, so part of an image isn't started while the link holds. Only the plain 4.5 V kit goes on the pads, never a high-voltage programmer, recovery included (PF7 is rated to VDD + 0.3 V, table 38-1).
 
-**Unproven.** Seen, for `ping`, `backup` and `flash`. `restore` has never run on this torch. That no command writes a fuse is shown on a fake chip only.
+**Unproven.** Seen, for `ping`, `backup` and `flash`. `restore` has never run on this torch. That no command writes a fuse, and what a failed write leaves, are shown on a fake chip only. A blank chip likely leaves PC1 floating, as reset does, which nobody has measured.
 
 ### H12. The programmer feeding the cell rail
 
