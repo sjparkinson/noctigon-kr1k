@@ -45,7 +45,7 @@ To turn on, the stock firmware raises PC1, waits 8 ms, writes the DAC and its re
 - DAC0 is 10-bit, its output DATA / 1024 of the reference, with the 10 bits at the top of `DAC0.DATA`. The output changes when the high byte is written (§34.3.2.3, §34.5.2).
 - The stock firmware switches the reference between 1.024 V and 2.5 V from level to level. Confirmed from source.
 - The references are ±4 %, and are only specified with VDD at 2.5 V or more (2.7 V for the 2.5 V one), which a nearly flat cell approaches (table 38-18).
-- The DAC's output range is 0.1 V to VDD − 0.1 V and it sinks 0.001 mA (table 38-23), so "DAC at zero" is only as low as the board pulls it. Settling is about 7 µs for a full-scale step.
+- The DAC's output range is 0.1 V to VDD − 0.1 V and it sinks 0.001 mA (table 38-23), so "DAC at zero" is only as low as the board pulls it. Settling is about 7 µs for a rising full-scale step into 50 pF. No figure is given for a falling one, which that sink current alone would take over 100 µs to make.
 - In power-down the DAC is off (§34.3.3). What PD6 floats to then is unknown.
 - Each path routes current through a different sense resistor. How the three combine, and what a path left on with the boost off does, is unmeasured.
 

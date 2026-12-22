@@ -28,9 +28,9 @@ Each way found so far that this torch could hurt someone or itself, what covers 
 
 **Hazard.** A path (PA5 to PA7) or the reference changed with the old code in DAC0 could ask for a hundred times the current.
 
-**Cover.** `hw::set_output` takes DAC0 to 0 and waits about 20 µs first. The paths are low whenever the light is off.
+**Cover.** `hw::set_output` takes DAC0 to 0 and waits about 150 µs first. The paths are low whenever the light is off.
 
-**Unproven.** Seen only as the same ramp. The wait is a guess, since how fast PD6 falls is unmeasured (the DAC sinks 0.001 mA, table 38-23).
+**Unproven.** Seen only as the same ramp. The wait is a guess, since how fast PD6 falls is unmeasured. The DAC sinks 0.001 mA at most, which takes about 125 µs to bring the 50 pF of table 38-23 down from 2.5 V, and the capacitance and any pull-down on this board are unknown. A turn-off doesn't wait, in the stock firmware's order, so PC1 and the paths go low while PD6 may still be falling.
 
 ### H4. A hang with the light on
 
