@@ -65,10 +65,14 @@ impl World {
         }
     }
 
-    /// Always reads 1 with the single-supply fuse (DS40002413B section 19.3.1).
-    pub fn vddio2s(&self) -> bool {
+    /// VDDIO2S always reads 1 then, and VDDIO2IF 0 (DS40002413B section 19.3.1).
+    pub fn single_supply(&self) -> bool {
         let supply = self.fuse(reg::FUSE_SYSCFG1).unwrap_or(0xFF) & FUSE_MVSYSCFG;
-        supply == FUSE_MVSYSCFG_SINGLE || self.scene.vddio2
+        supply == FUSE_MVSYSCFG_SINGLE
+    }
+
+    pub fn vddio2s(&self) -> bool {
+        self.single_supply() || self.scene.vddio2
     }
 }
 

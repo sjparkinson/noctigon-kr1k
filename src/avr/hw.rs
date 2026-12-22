@@ -158,9 +158,19 @@ pub fn hold_enable_low() {
     out!(reg::VPORTC_DIR, PORTC_OUTPUTS);
 }
 
-/// Whether PORTC's pins follow their PORT registers (section 19.5.3).
+/// Whether PORTC's pins follow their PORT registers (section 19.5.3). With
+/// PC1 high, a dip since the last pass counts too, since the pin comes back
+/// high after one (section 19.3.2.1) and only the flag shows it (section
+/// 19.5.2). With PC1 low a dip does nothing, and power-up likely sets the flag.
 pub fn vddio2_ok() -> bool {
-    read(reg::MVIO_STATUS) & regs::MVIO_VDDIO2S != 0
+    let dipped = if lit() {
+        read(reg::MVIO_INTFLAGS) & regs::MVIO_VDDIO2IF != 0
+    } else {
+        write(reg::MVIO_INTFLAGS, regs::MVIO_VDDIO2IF);
+        false
+    };
+    // Last, so a loss after the flag's dealt with still reads as missing.
+    read(reg::MVIO_STATUS) & regs::MVIO_VDDIO2S != 0 && !dipped
 }
 
 pub fn init() {
