@@ -476,6 +476,74 @@ const MISTAKES: &[Mistake] = &[
         stage: Stage::Simulator,
         expect: "addresses the bus again after a NACK",
     },
+    Mistake {
+        name: "reset-flags-cleared-before-the-read",
+        file: HW,
+        find: "    let flags = read(reg::RSTCTRL_RSTFR);\n    \
+               write(reg::RSTCTRL_RSTFR, flags);\n    flags\n",
+        replace: "    write(reg::RSTCTRL_RSTFR, u8::MAX);\n    read(reg::RSTCTRL_RSTFR)\n",
+        stage: Stage::Simulator,
+        expect: "after a watchdog reset",
+    },
+    Mistake {
+        name: "watchdog-reset-masked-off",
+        file: HW,
+        find: "    write(reg::RSTCTRL_RSTFR, flags);\n    flags\n",
+        replace: "    write(reg::RSTCTRL_RSTFR, flags);\n    flags & !regs::RSTCTRL_WDRF\n",
+        stage: Stage::Simulator,
+        expect: "after a watchdog reset",
+    },
+    Mistake {
+        name: "wdtcfg-and-bodcfg-swapped",
+        file: HW,
+        find: "        wdtcfg: read(reg::FUSE_WDTCFG),\n        bodcfg: read(reg::FUSE_BODCFG),\n",
+        replace: "        wdtcfg: read(reg::FUSE_BODCFG),\n        \
+                  bodcfg: read(reg::FUSE_WDTCFG),\n",
+        stage: Stage::Simulator,
+        expect: "with FUSE.WDTCFG at",
+    },
+    Mistake {
+        name: "codesize-and-bootsize-assumed",
+        file: HW,
+        find: "        codesize: read(reg::FUSE_CODESIZE),\n        \
+               bootsize: read(reg::FUSE_BOOTSIZE),\n",
+        replace: "        codesize: 0,\n        bootsize: 0,\n",
+        stage: Stage::Simulator,
+        expect: "with FUSE.CODESIZE at",
+    },
+    Mistake {
+        name: "bootsize-assumed",
+        file: HW,
+        find: "        bootsize: read(reg::FUSE_BOOTSIZE),\n",
+        replace: "        bootsize: 0,\n",
+        stage: Stage::Simulator,
+        expect: "with FUSE.BOOTSIZE at",
+    },
+    Mistake {
+        name: "unused-pin-floats",
+        file: HW,
+        find: "    pin_ctrl(reg::PORTC_PIN0CTRL, UNUSED_PC3, regs::PORT_PULLUPEN);\n",
+        replace: "",
+        stage: Stage::Simulator,
+        expect: "leaves PORTC.PIN3CTRL at 0x00, not 0x08",
+    },
+    Mistake {
+        name: "dac-code-left-at-start-up",
+        file: HW,
+        find: "    write16(reg::DAC0_DATA, 0);\n    write(reg::DAC0_CTRLA,",
+        replace: "    write(reg::DAC0_CTRLA,",
+        stage: Stage::Simulator,
+        expect: "with DAC0, the paths and the aux left on",
+    },
+    // Fits a 64 Hz tick, but not a fast one.
+    Mistake {
+        name: "twi-wait-too-long-for-a-fast-tick",
+        file: HW,
+        find: "const TWI_POLLS: u16 = 900;\n",
+        replace: "const TWI_POLLS: u16 = 1200;\n",
+        stage: Stage::Simulator,
+        expect: "with the fastest ticks and SCL held low",
+    },
 ];
 
 /// The firmware never asks for these, so only examples/guards.rs reaches them,

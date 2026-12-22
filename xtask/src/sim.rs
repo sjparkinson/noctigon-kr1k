@@ -20,7 +20,9 @@ use std::thread;
 use kr1k::TICKS_PER_SECOND;
 use kr1k::battery::COLLAPSE_BELOW;
 use kr1k::board;
+use kr1k::limits::Health;
 use kr1k::ramp::{CEILING, Output, Vref};
+use kr1k::selftest::{self, Faults};
 use kr1k::sensors::{CYCLE_TICKS, Channel};
 use kr1k::testing::{self, Action, AdcFault, EXAMPLES, Example, Paced, PitPhase, Sample, Scene};
 use kr1k::ui::Aux;
@@ -40,7 +42,7 @@ use crate::stamp;
 use crate::switching::RandomSwitching;
 use crate::twi::{Fault, Twi};
 use crate::updi::map;
-use crate::world::{CALIBRATION, World};
+use crate::world::{BAD_FUSES, CALIBRATION, FACTORY_FUSES, FUSE_BYTES, World};
 
 // Only what the ATDF names goes here, since anything hand-written in
 // src/regs.rs is the firmware's choice.
@@ -49,7 +51,7 @@ use kr1k::regs::{
     ADC_PRESC, ADC_RESRDY, ADC_RESSEL_12BIT, ADC_SAMPDLY, ADC_SAMPLEN, ADC_SAMPNUM,
     ADC_SAMPNUM_ACC4, ADC_STCONV, CRCSCAN_BUSY, CRCSCAN_ENABLE, CRCSCAN_OK, CRCSCAN_SRC_FLASH,
     DAC_ENABLE, DAC_OUTEN, MVIO_VDDIO2IF, MVIO_VDDIO2S, PORT_INVEN, PORT_ISC, PORT_PULLUPEN,
-    RSTCTRL_PORF, RTC_CTRLBUSY, RTC_PI, RTC_PITEN, SLPCTRL_SEN, TCB_CAPT, TCB_ENABLE,
+    RSTCTRL_PORF, RSTCTRL_WDRF, RTC_CTRLBUSY, RTC_PI, RTC_PITEN, SLPCTRL_SEN, TCB_CAPT, TCB_ENABLE,
     VREF_REFSEL_1V024, VREF_REFSEL_2V048, VREF_REFSEL_2V500, WDT_LOCK, WDT_PERIOD, WDT_SYNCBUSY,
     WDT_WINDOW, addr as reg,
 };
@@ -243,54 +245,6 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
     boot_order(linked.boot(signed.clone())?).map_err(|e| format!("start-up order: {e}"))?;
     unhandled_interrupt(power_on()?)
         .map_err(|e| format!("with an interrupt that has no handler: {e}"))?;
-    // Errors come back in this order. The late ones would report many a
-    // mistake as a wrong output before the run that names it.
-    let faults: [(FaultCheck, &str); 6] = [
-        (slow_ticks, "with the slowest ticks"),
-        (oscillator_stops, "with the 32 kHz oscillator stopped"),
-        (adc_never_answers, "with a dead ADC"),
-        (adc_stuck, "with the ADC stuck on one reading"),
-        (switch_stuck, "with the switch stuck down"),
-        (vddio2_missing, "with VDDIO2 missing"),
-    ];
-    let late_faults: [(FaultCheck, &str); 12] = [
-        (cell_collapses, "with a collapsing cell"),
-        (
-            |sim, report| bad_bus(sim, Fault::Absent, report),
-            "with the AW2016 never answering",
-        ),
-        (
-            |sim, report| bad_bus(sim, Fault::SdaLow, report),
-            "with SDA held low",
-        ),
-        (
-            |sim, report| bad_bus(sim, Fault::SclLow, report),
-            "with SCL held low",
-        ),
-        (vddio2_drops, "with VDDIO2 going while lit"),
-        (vddio2_dips, "with VDDIO2 dipping for less than a tick"),
-        (
-            dead_oscillator_at_boot,
-            "with the 32 kHz oscillator dead from power-on",
-        ),
-        (
-            dead_oscillator_at_rest,
-            "with the 32 kHz oscillator dead when a rest ends",
-        ),
-        (
-            |sim, report| resting(sim, PitPhase::Aligned, report),
-            "resting, the PIT aligned",
-        ),
-        (
-            |sim, report| resting(sim, PitPhase::Early, report),
-            "resting, the PIT's first tick early",
-        ),
-        (
-            |sim, report| resting(sim, PitPhase::Late, report),
-            "resting, the PIT's first tick late",
-        ),
-        (stale_edges, "resting, with an edge on every slow tick"),
-    ];
     let power_on = &power_on;
     let reports: Vec<Result<Report, String>> = thread::scope(|scope| {
         let spawn = |(check, name): (FaultCheck, &'static str)| {
@@ -300,7 +254,7 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
                 Ok(report)
             })
         };
-        let faults = faults.map(spawn);
+        let faults = FAULTS.map(spawn);
         // Spawning every run before joining any is what runs them in parallel.
         let runs: Vec<_> = EXAMPLES
             .iter()
@@ -308,11 +262,18 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
             .chain([None])
             .map(|example| scope.spawn(move || both_ways(power_on, example)))
             .collect();
-        let late_faults = late_faults.map(spawn);
+        let late_faults = LATE_FAULTS.map(spawn);
+        let fuses = BAD_FUSES.map(|(addr, value)| {
+            scope.spawn(move || {
+                bad_fuse(power_on()?, addr, value)
+                    .map_err(|e| format!("with {} at {value:#04x}: {e}", name(addr)))
+            })
+        });
         faults
             .into_iter()
             .chain(runs)
             .chain(late_faults)
+            .chain(fuses)
             .map(|run| run.join().unwrap_or_else(|_| Err("a run panicked".into())))
             .collect()
     });
@@ -331,6 +292,62 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
 }
 
 type FaultCheck = fn(Sim, &mut Report) -> Result<(), String>;
+
+// Errors come back in this order. The late ones would report many a mistake as
+// a wrong output before the run that names it.
+const FAULTS: [(FaultCheck, &str); 6] = [
+    (slow_ticks, "with the slowest ticks"),
+    (oscillator_stops, "with the 32 kHz oscillator stopped"),
+    (adc_never_answers, "with a dead ADC"),
+    (adc_stuck, "with the ADC stuck on one reading"),
+    (switch_stuck, "with the switch stuck down"),
+    (vddio2_missing, "with VDDIO2 missing"),
+];
+const LATE_FAULTS: [(FaultCheck, &str); 16] = [
+    (watchdog_reset, "after a watchdog reset"),
+    (fast_ticks, "with the fastest ticks"),
+    (found_set, "with DAC0, the paths and the aux left on"),
+    (cell_collapses, "with a collapsing cell"),
+    (
+        |sim, report| bad_bus(sim, Fault::Absent, report),
+        "with the AW2016 never answering",
+    ),
+    (
+        |sim, report| bad_bus(sim, Fault::SdaLow, report),
+        "with SDA held low",
+    ),
+    (
+        |sim, report| bad_bus(sim, Fault::SclLow, report),
+        "with SCL held low",
+    ),
+    (
+        fast_ticks_bad_bus,
+        "with the fastest ticks and SCL held low",
+    ),
+    (vddio2_drops, "with VDDIO2 going while lit"),
+    (vddio2_dips, "with VDDIO2 dipping for less than a tick"),
+    (
+        dead_oscillator_at_boot,
+        "with the 32 kHz oscillator dead from power-on",
+    ),
+    (
+        dead_oscillator_at_rest,
+        "with the 32 kHz oscillator dead when a rest ends",
+    ),
+    (
+        |sim, report| resting(sim, PitPhase::Aligned, report),
+        "resting, the PIT aligned",
+    ),
+    (
+        |sim, report| resting(sim, PitPhase::Early, report),
+        "resting, the PIT's first tick early",
+    ),
+    (
+        |sim, report| resting(sim, PitPhase::Late, report),
+        "resting, the PIT's first tick late",
+    ),
+    (stale_edges, "resting, with an edge on every slow tick"),
+];
 
 const LANDING_MARGIN: u32 = 2 * int::u32_from_u16(TICKS_PER_SECOND);
 
@@ -429,6 +446,83 @@ const _: () = assert!(4 * SLOWEST_TICK_CYCLES < DEADLINE_CYCLES);
 fn slow_ticks(mut sim: Sim, report: &mut Report) -> Result<(), String> {
     sim.chip.tick_cycles = SLOWEST_TICK;
     lit(&mut sim, 2 * TICKS_PER_SECOND, report)
+}
+
+/// The other way, by the same guess and the main oscillator 5% slow.
+const FASTEST_TICK_CYCLES: u64 = TICK_CYCLES * 95 / 130;
+const FASTEST_TICK: NonZeroU64 = NonZeroU64::new(FASTEST_TICK_CYCLES).unwrap();
+
+fn fast_ticks(mut sim: Sim, report: &mut Report) -> Result<(), String> {
+    sim.chip.tick_cycles = FASTEST_TICK;
+    ends_off(in_step(&mut sim, script(BUS_WORDS)?, report)?)?;
+    if sim.chip.pc1_rises < 2 || sim.chip.twi.sessions == 0 {
+        return Err("the light and the aux didn't both come on, so this checked little".into());
+    }
+    Ok(())
+}
+
+/// SCL held low takes the longest pass there is.
+fn fast_ticks_bad_bus(mut sim: Sim, report: &mut Report) -> Result<(), String> {
+    sim.chip.tick_cycles = FASTEST_TICK;
+    bad_bus(sim, Fault::SclLow, report)
+}
+
+/// A click after a power-on check has failed.
+fn stays_dark(sim: &mut Sim, report: &mut Report) -> Result<(), String> {
+    let mut last = None;
+    let samples = script("wait:1s 1C wait:1s")?;
+    let end = in_step_with(sim, samples, report, |_, rig| {
+        last = Some((rig.health(), rig.aux()));
+    })?;
+    ends_off(end)?;
+    if last != Some((Health::Fault, Aux::White)) {
+        return Err(format!("ends as {last:?}, not a fault showing white"));
+    }
+    if sim.chip.pc1_rises != 0 {
+        return Err("raised PC1 after a power-on check failed".into());
+    }
+    Ok(())
+}
+
+/// Main reads RSTFR after this, with the power-on flags already cleared by the
+/// boot the watchdog cut short.
+fn watchdog_reset(mut sim: Sim, report: &mut Report) -> Result<(), String> {
+    sim.chip.rstfr = RSTCTRL_WDRF;
+    stays_dark(&mut sim, report)
+}
+
+fn bad_fuse(mut sim: Sim, addr: usize, value: u8) -> Result<Report, String> {
+    let mut fuses = FACTORY_FUSES;
+    let fuse = addr
+        .checked_sub(reg::FUSE_WDTCFG)
+        .and_then(|at| fuses.get_mut(at))
+        .ok_or("isn't a fuse")?;
+    *fuse = value;
+    sim.chip.fuses = Some(fuses);
+    let mut report = Report::default();
+    stays_dark(&mut sim, &mut report)?;
+    Ok(report)
+}
+
+/// PC1 is `found_lit`'s.
+fn found_set(mut sim: Sim, report: &mut Report) -> Result<(), String> {
+    for (a, value) in [
+        (reg::VPORTA_DIR, PATHS),
+        (reg::VPORTA_OUT, PATHS),
+        (reg::VREF_DAC0REF, VREF_REFSEL_2V500),
+        (DAC_PIN_CTRL, ISC_INPUT_DISABLE),
+        (reg::DAC0_CTRLA, DAC_DRIVING),
+    ] {
+        *sim.chip.io_mut(a) = value;
+    }
+    sim.chip.dac.code = 1023;
+    sim.chip.twi.aw2016.left_lit()?;
+    let end = in_step(&mut sim, script("wait:1s 1C wait:1s 1C wait:1s")?, report)?;
+    ends_off(end)?;
+    if sim.chip.pc1_rises != 1 {
+        return Err("the light didn't come on once, so this checked little".into());
+    }
+    Ok(())
 }
 
 fn adc_never_answers(sim: Sim, report: &mut Report) -> Result<(), String> {
@@ -699,10 +793,12 @@ fn stale_edges(mut sim: Sim, report: &mut Report) -> Result<(), String> {
     Ok(())
 }
 
+/// The light and the aux, one after the other.
+const BUS_WORDS: &str = "1C wait:1s 2H wait:1s 1C wait:6s 2H wait:1s 1C 1H wait:1s 1C wait:1s";
+
 fn bad_bus(mut sim: Sim, fault: Fault, report: &mut Report) -> Result<(), String> {
     sim.chip.twi.fault = fault;
-    let words = "1C wait:1s 2H wait:1s 1C wait:6s 2H wait:1s 1C 1H wait:1s 1C wait:1s";
-    let end = in_step(&mut sim, script(words)?, report)?;
+    let end = in_step(&mut sim, script(BUS_WORDS)?, report)?;
     ends_off(end)?;
     if sim.chip.pc1_rises < 2 {
         return Err("the light didn't come on twice, so this checked nothing".into());
@@ -927,7 +1023,9 @@ fn in_step_with(
             Landing::Until(_) => true,
             Landing::Off | Landing::Watch => false,
         };
-        sim.chip.enter(World::from(sample.scene)).map_err(at)?;
+        sim.chip
+            .enter(sim.chip.world_of(sample.scene))
+            .map_err(at)?;
         // Not the scene's with single-supply fuses or VDDIO2 going mid-pass.
         let scene = Scene {
             vddio2: sim.chip.vddio2_held(),
@@ -979,12 +1077,19 @@ fn in_step_with(
         was_resting = rig.resting();
         pass_ends_agree(sim, &rig, &ends, feeds, powered_down).map_err(at)?;
     }
+    sim.chip
+        .pins_set_up()
+        .map_err(|e| format!("by the end, {e}"))?;
     report.take(sim);
     Ok(finished.then(|| rig.level()))
 }
 
 fn power_on(sim: &mut Sim, scene: Scene) -> Result<Paced, String> {
-    let power_on = World::from(scene);
+    let power_on = sim.chip.world_of(scene);
+    let faults = Faults {
+        hang: selftest::hung(sim.chip.rstfr),
+        ..power_on.faults()
+    };
     sim.chip.set_world(power_on)?;
     if power_on.scene.corrupt_flash {
         // The checksum's high byte, which is never code.
@@ -1003,7 +1108,10 @@ fn power_on(sim: &mut Sim, scene: Scene) -> Result<Paced, String> {
     if sim.chip.wdt_open() == 0 {
         return Err("hw::start_watchdog never turned the watchdog on".into());
     }
-    let mut rig = Paced::new(power_on.faults(), sim.chip.grid);
+    sim.chip
+        .pins_set_up()
+        .map_err(|e| format!("hw::init: {e}"))?;
+    let mut rig = Paced::new(faults, sim.chip.grid);
     rig.phase = sim.chip.pit_phase;
     rig.bus_fails = sim.chip.twi.fault != Fault::None;
     Ok(rig)
@@ -1603,6 +1711,7 @@ impl Sim {
             let rest = end.0.checked_sub(start.0)?.checked_sub(waited)?;
             rest.checked_add(waited / 4)
         };
+        let budget = TICK_BUDGET.min(self.chip.tick_cycles.get() / 4);
         let miscounted = "counted more instructions waiting on WDT.STATUS than the pass ran";
         while self.chip.grid == grid {
             self.step()?;
@@ -1617,9 +1726,9 @@ impl Sim {
                 pass_end.get_or_insert((self.counted, self.chip.wdt_waits));
             }
             let end = pass_end.unwrap_or((self.counted, self.chip.wdt_waits));
-            if ran(end).ok_or(miscounted)? > TICK_BUDGET {
+            if ran(end).ok_or(miscounted)? > budget {
                 return Err(format!(
-                    "a pass of the main loop ran past {TICK_BUDGET} instructions, \
+                    "a pass of the main loop ran past {budget} instructions, \
                      so it hangs or misses 64 Hz ticks"
                 ));
             }
@@ -1913,6 +2022,8 @@ struct Chip {
     adc: Adc,
     rstfr: u8,
     world: World,
+    /// In place of every scene's, so a run can have a bad one a script can't.
+    fuses: Option<[u8; FUSE_BYTES]>,
     vddio2_lost_at: Option<u64>,
     lost_lit: bool,
     tick_taken_at: u64,
@@ -1979,6 +2090,7 @@ impl Chip {
             adc: Adc::default(),
             rstfr: RSTCTRL_PORF,
             world: World::NORMAL,
+            fuses: None,
             vddio2_lost_at: None,
             lost_lit: false,
             tick_taken_at: 0,
@@ -2064,6 +2176,14 @@ impl Chip {
     /// Reads 1 with single supply (§19.3.1).
     fn vddio2_ok(&self) -> bool {
         self.world.vddio2s()
+    }
+
+    fn world_of(&self, scene: Scene) -> World {
+        let world = World::from(scene);
+        World {
+            fuses: self.fuses.unwrap_or(world.fuses),
+            ..world
+        }
     }
 
     fn set_world(&mut self, world: World) -> Result<(), String> {
@@ -2196,6 +2316,55 @@ impl Chip {
             return Err("the PIT isn't on at 512 cycles, 64 Hz".into());
         }
         Ok(())
+    }
+
+    /// Every pin but PF7, which is UPDI's.
+    fn pins_set_up(&self) -> Result<(), String> {
+        const FLOATING: &str = "nothing's on it, so it floats without a pull-up";
+        let on_a = |pin: u8| reg::PORTA_PIN0CTRL.saturating_add(usize::from(pin));
+        let on_c = |pin: u8| reg::PORTC_PIN0CTRL.saturating_add(usize::from(pin));
+        let on_d = |pin: u8| reg::PORTD_PIN0CTRL.saturating_add(usize::from(pin));
+        let pins = [
+            (on_a(board::FET), PORT_PULLUPEN, FLOATING),
+            (HELD_LOW_CTRL, 0, "it's an output"),
+            (TWI_SDA_CTRL, 0, "it's TWI0's"),
+            (TWI_SCL_CTRL, 0, "it's TWI0's"),
+            (on_a(board::BUTTON_LED), 0, "it's an output"),
+            (PATH3_CTRL, 0, "it's an output"),
+            (PATH2_CTRL, 0, "it's an output"),
+            (PATH1_CTRL, 0, "it's an output"),
+            (ENABLE_CTRL, 0, "it's an output"),
+            (on_c(board::UNUSED_PC2), PORT_PULLUPEN, FLOATING),
+            (on_c(board::UNUSED_PC3), PORT_PULLUPEN, FLOATING),
+            (SWITCH_CTRL, ISC_BOTHEDGES, "it's the switch"),
+            (on_d(board::UNUSED_PD5), PORT_PULLUPEN, FLOATING),
+            (DAC_PIN_CTRL, ISC_INPUT_DISABLE, "it's DAC0's output"),
+            (on_d(board::POWER_BANK), PORT_PULLUPEN, FLOATING),
+            (reg::PORTF_PIN6CTRL, PORT_PULLUPEN, FLOATING),
+        ];
+        if let Some(&(a, want, why)) = pins.iter().find(|&&(a, want, _)| self.io(a) != want) {
+            return Err(format!(
+                "leaves {} at {:#04x}, not {want:#04x}: {why}",
+                name(a),
+                self.io(a)
+            ));
+        }
+        let outputs = [
+            (
+                reg::VPORTA_DIR,
+                PATHS | 1 << board::BUTTON_LED | 1 << board::HELD_LOW,
+            ),
+            (reg::VPORTC_DIR, ENABLE),
+            (reg::VPORTD_DIR, DAC_PIN),
+        ];
+        match outputs.iter().find(|&&(a, want)| self.io(a) != want) {
+            Some(&(a, want)) => Err(format!(
+                "leaves {} at {:#04x}, not {want:#04x}, so a pin that should be driven isn't",
+                name(a),
+                self.io(a)
+            )),
+            None => Ok(()),
+        }
     }
 
     fn tcb_running(&self) -> bool {
@@ -3089,6 +3258,12 @@ impl Chip {
                 ));
             }
         }
+        if value == DAC_DRIVING && self.dac.code != 0 {
+            return Err(format!(
+                "turns DAC0 on with {} in DAC0.DATA: 0 goes there first (section 34.3.1)",
+                self.dac.code
+            ));
+        }
         *self.io_mut(reg::DAC0_CTRLA) = value;
         Ok(())
     }
@@ -3736,6 +3911,12 @@ mod tests {
     fn dark() -> Chip {
         let mut chip = Chip::new(Vec::new());
         for (a, value) in [
+            (reg::PORTA_PIN0CTRL, PORT_PULLUPEN),
+            (reg::PORTC_PIN2CTRL, PORT_PULLUPEN),
+            (reg::PORTC_PIN3CTRL, PORT_PULLUPEN),
+            (reg::PORTD_PIN5CTRL, PORT_PULLUPEN),
+            (reg::PORTD_PIN7CTRL, PORT_PULLUPEN),
+            (reg::PORTF_PIN6CTRL, PORT_PULLUPEN),
             (DAC_PIN_CTRL, ISC_INPUT_DISABLE),
             (SWITCH_CTRL, ISC_BOTHEDGES),
             (reg::VPORTA_OUT, 0),
@@ -3752,6 +3933,25 @@ mod tests {
         }
         wide(&mut chip, reg::TCB0_CCMP, TIMER_PERIOD_CLOCKS - 1).unwrap();
         chip
+    }
+
+    #[test]
+    fn every_pin_has_to_be_set_up_and_every_output_driven() {
+        dark().pins_set_up().unwrap();
+        let pins = [
+            (reg::PORTA_PIN0CTRL, 8),
+            (reg::PORTC_PIN1CTRL, 3),
+            (reg::PORTD_PIN4CTRL, 4),
+            (reg::PORTF_PIN6CTRL, 1),
+        ];
+        let pins = pins.iter().flat_map(|&(first, n)| first..first + n);
+        let dirs = [reg::VPORTA_DIR, reg::VPORTC_DIR, reg::VPORTD_DIR];
+        for a in pins.chain(dirs) {
+            let mut chip = dark();
+            chip.io[a] ^= PORT_PULLUPEN;
+            let err = chip.pins_set_up().unwrap_err();
+            assert!(err.starts_with(&format!("leaves {} at", name(a))), "{err}");
+        }
     }
 
     fn lit() -> Chip {
@@ -5358,10 +5558,18 @@ mod tests {
 
     /// The least a firmware can be and still tick.
     fn ticking() -> Sim {
-        let handler = sts(16, reg::RTC_PITINTFLAGS as u16)
-            .into_iter()
-            .chain([RETI]);
+        // Both vectors go to it.
+        let handler = sts(16, reg::RTC_PITINTFLAGS as u16).into_iter().chain([
+            NOP,
+            out(reg::VPORTD_INTFLAGS as u16, 18),
+            RETI,
+        ]);
         let mut words = handled_by(VECTOR_RTC_PIT, &handler.collect::<Vec<_>>());
+        let slot = |vector: u8| usize::from(vector) * VECTOR_WORDS as usize;
+        words.copy_within(
+            slot(VECTOR_RTC_PIT)..slot(VECTOR_RTC_PIT) + 2,
+            slot(VECTOR_PORTD),
+        );
         // `lds r17, VPORTD.IN`, `sleep`, then back to the `lds`.
         words[1] = 0x9110;
         words[2] = reg::VPORTD_IN as u16;
@@ -5369,8 +5577,8 @@ mod tests {
         words[4] = SPIN - 3;
         let mut sim = sim(words);
         sim.cpu.r[16] = RTC_PI;
+        sim.cpu.r[18] = SWITCH;
         let mut chip = dark();
-        poke(&mut chip, SWITCH_CTRL, ISC_INTDISABLE).unwrap();
         poke(&mut chip, reg::RTC_PITINTCTRL, RTC_PI).unwrap();
         chip.pit_busy = 0;
         poke(&mut chip, reg::RTC_PITCTRLA, PIT_FAST).unwrap();
