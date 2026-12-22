@@ -10,8 +10,8 @@ use core::ptr::{
 
 use kr1k::aw2016::{self, Update};
 use kr1k::board::{
-    BUTTON_LED, DAC, ENABLE, FET, HELD_LOW, PATHS, POWER_BANK, SWITCH, UNUSED_PC2, UNUSED_PC3,
-    UNUSED_PD5,
+    BUTTON_LED, DAC, ENABLE, FET, HELD_LOW, PATHS, POWER_BANK, RESET, SWITCH, UNUSED_PC2,
+    UNUSED_PC3, UNUSED_PD5,
 };
 use kr1k::ramp::{DAC_MAX, Output, Vref};
 use kr1k::selftest::Fuses;
@@ -215,6 +215,8 @@ pub fn init_pins() {
     // PC1 never get one. PA2 and PA3 (TWI0) are never outputs, since SCL held
     // low for 130 ms shuts the AW2016 down, and get no pull-up, since the
     // board likely has its own. PD6's input buffer is off (section 34.3.1).
+    // PF6 floats without a pull-up, since the factory fuses make it an input
+    // (section 8.8.2.4). PF7 is UPDI and never written.
     pin_ctrl(reg::PORTA_PIN0CTRL, FET, regs::PORT_PULLUPEN);
     pin_ctrl(reg::PORTA_PIN0CTRL, HELD_LOW, 0);
     pin_ctrl(reg::PORTC_PIN0CTRL, ENABLE, 0);
@@ -223,6 +225,7 @@ pub fn init_pins() {
     pin_ctrl(reg::PORTD_PIN0CTRL, UNUSED_PD5, regs::PORT_PULLUPEN);
     pin_ctrl(reg::PORTD_PIN0CTRL, DAC, regs::PORT_ISC_INPUT_DISABLE);
     pin_ctrl(reg::PORTD_PIN0CTRL, POWER_BANK, regs::PORT_PULLUPEN);
+    pin_ctrl(reg::PORTF_PIN0CTRL, RESET, regs::PORT_PULLUPEN);
 
     // OUT before DIR. PD6 is an output at 0, as the stock firmware has it, in
     // case DAC0 lets go of it in power-down (section 34.3.3, unconfirmed).

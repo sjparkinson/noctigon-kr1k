@@ -27,7 +27,7 @@ No schematic, teardown or driver photo of a KR1K is public. What only the stock 
 | PA2, PA3 | TWI0 SDA, SCL | To the AW2016. The board likely has its own pull-ups, unseen |
 | PA1 | Unknown | An output held low, as the stock build on this torch has it |
 | PA0, PC2, PC3, PD5, PD7 | Unused | They get the pull-up |
-| PF6 | nRST | Input only. No pad |
+| PF6 | nRST | Input only. No pad. The factory `RSTPINCFG` makes it a plain input (§8.8.2.4), so it gets the pull-up |
 | PF7 | UPDI | The programming pin |
 
 Confirmed as what the stock firmware's hardware definition says, with the pin functions confirmed by DS40002413B §3.1. PA1 is the exception. The stock source gives it a pull-up, but the build on this torch writes 0xF2 to `VPORTA.DIR` at reset and never sets PA1's `OUT` (on this torch, from the backup and a `peek`). What PA1 connects to is unknown.
