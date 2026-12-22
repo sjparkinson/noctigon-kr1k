@@ -9,7 +9,8 @@
 //! Only the registers the firmware touches are modelled, and touching any
 //! other is an error. Chip resets aren't modelled, so a watchdog bite is a
 //! failed run, and nothing analogue is either. Time counts instructions, each
-//! taken as one clock, except the budgets, which take each as four.
+//! taken as one clock, except the budgets, which take each as four, and DAC0's
+//! fall, which counts a branch taken as two.
 
 use std::iter;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -28,7 +29,9 @@ use kr1k::watchdog::{
     TICK_DEADLINE_PERIODS, TIMER_PERIOD_CLOCKS,
 };
 
-use crate::avr::{Bus, Cpu, I, IO_LOW_END, VECTOR_WORDS, is_call, is_two_words, ldi, ldi_operands};
+use crate::avr::{
+    Bus, Cpu, I, IO_LOW_END, VECTOR_WORDS, is_branch, is_call, is_two_words, ldi, ldi_operands,
+};
 use crate::crc;
 use crate::elf::{DATA_SPACE, Elf, SRAM};
 use crate::int;
@@ -135,9 +138,9 @@ pub const TICK_BUDGET: u64 = TICK_CYCLES / 4;
 /// §15.3.2.3, table 15-1.
 const INTERRUPT_CYCLES: u64 = 10;
 pub const HANDLER_BUDGET: u64 = (TIMER_PERIOD - INTERRUPT_CYCLES) / 4;
-/// 10 µs (table 38-23). A floor, since how fast PD6 falls on this board is
-/// unknown.
-const DAC_SETTLE_CYCLES: u64 = SECOND_CYCLES / 100_000;
+/// 150 µs, what the firmware means to wait. How fast PD6 falls on this board is
+/// unknown (H3 in docs/safety.md).
+const DAC_FALL_CYCLES: u64 = SECOND_CYCLES * 150 / 1_000_000;
 /// 2 µs, table 38-18's tINTREF.
 const VREF_SETTLE_CYCLES: u64 = SECOND_CYCLES / 500_000;
 /// 8 ms, the stock firmware's wait for the boost converter.
@@ -936,8 +939,10 @@ fn in_step_with(
             sim.chip.wdt.feeds,
             sim.late_edges,
         );
-        let took = sim.tick(sample.pressed).map_err(at)?;
+        let last = rig.output();
         let mut ends: Vec<End> = rig.sample(sample.pressed, &scene).into_iter().collect();
+        sim.chip.outputs = Some([last, rig.output()]);
+        let took = sim.tick(sample.pressed).map_err(at)?;
         let passes = sim.chip.switch_reads.abs_diff(reads);
         // A late bounce wakes a slow sleep with nothing to see.
         while passes > ends.len() && sim.late_edges > late_edges {
@@ -990,6 +995,7 @@ fn power_on(sim: &mut Sim, scene: Scene) -> Result<Paced, String> {
             .ok_or("can't corrupt flash: the image isn't padded to all of flash")?;
         *byte ^= 0x01;
     }
+    sim.chip.outputs = Some([Output::OFF; 2]);
     sim.tick(false).map_err(|e| format!("hw::init: {e}"))?;
     sim.chip
         .clocked_as_modelled()
@@ -1443,7 +1449,12 @@ impl Sim {
         let handling = self.cpu.handling;
         // `hw::halt` gets the main loop's rules, wherever it was reached from.
         self.chip.in_handler = handling.is_some() && !self.abandoned;
+        let branch = awake && self.chip.fetch(self.cpu.pc).is_some_and(is_branch);
+        let next = self.cpu.pc.wrapping_add(1);
         self.cpu.step(&mut self.chip)?;
+        if branch && self.cpu.handling == handling && self.cpu.pc != next {
+            self.chip.branches = self.chip.branches.saturating_add(1);
+        }
         // §13.3.1 and figure 15-1. Neither says the other's enough, so both.
         if self.chip.down && self.cpu.flag(I) {
             return Err(format!(
@@ -1750,8 +1761,10 @@ struct Adc {
 #[derive(Default)]
 struct Dac {
     code: u16,
-    /// Meaningless while `code` isn't 0.
+    /// In `Chip::clocks`. Meaningless while `code` isn't 0.
     zero_since: u64,
+    /// Why a reference lowered too soon is wrong, unless PC1 drops next.
+    hurried: Option<String>,
 }
 
 #[derive(Default)]
@@ -1859,6 +1872,10 @@ struct Chip {
     io: Vec<u8>,
     /// Counts instructions while awake and jumps to the next event asleep.
     now: u64,
+    /// The second clock of each branch taken (instruction set manual, `BRBC`).
+    branches: u64,
+    /// The library's last output and its next, while they're known.
+    outputs: Option<[Output; 2]>,
     next_event: u64,
     unlocked_until: Option<u64>,
     /// The key's first store to the bus or `sleep` ends it.
@@ -1927,6 +1944,8 @@ impl Chip {
             sram: vec![JUNK; usize::from(SRAM.end - SRAM.start)],
             io: vec![0; 0x1100],
             now: 0,
+            branches: 0,
+            outputs: None,
             next_event: TICK_CYCLES,
             unlocked_until: None,
             ccp_hold: false,
@@ -2469,11 +2488,12 @@ impl Chip {
     }
 
     fn shows(&self, output: Output) -> Result<(), String> {
-        let reference = match output.vref {
-            Vref::V1024 => VREF_REFSEL_1V024,
-            Vref::V2500 => VREF_REFSEL_2V500,
-        };
-        let want = (output.enable, output.dac, reference, output.paths.mask());
+        let want = (
+            output.enable,
+            output.dac,
+            reference(output.vref),
+            output.paths.mask(),
+        );
         let have = (
             self.enabled_high(),
             self.dac.code,
@@ -2506,14 +2526,51 @@ impl Chip {
 
     fn dac_quiet(&self, what: &str) -> Result<(), String> {
         self.dac_zero(what)?;
-        let since = self.since(self.dac.zero_since)?;
-        if since < DAC_SETTLE_CYCLES {
+        let since = self.clocks().saturating_sub(self.dac.zero_since);
+        if since < DAC_FALL_CYCLES {
             return Err(format!(
-                "{what} with PC1 high {since} instructions after DAC0 went to 0, short of \
-                 the {DAC_SETTLE_CYCLES} clocks its output takes to settle (table 38-23)"
+                "{what} with PC1 high {since} clocks after DAC0 went to 0, short of the \
+                 {DAC_FALL_CYCLES} (150 µs) its output is given to fall (table 38-23)"
             ));
         }
         Ok(())
+    }
+
+    /// Never more than the real chip has run.
+    const fn clocks(&self) -> u64 {
+        self.now.saturating_add(self.branches)
+    }
+
+    /// DAC0's code only means a current with its reference and paths, so the
+    /// three go together.
+    fn asked_for(&self, code: u16) -> Result<(), String> {
+        let Some(outputs) = &self.outputs else {
+            return Ok(());
+        };
+        let now = (code, self.dac_reference(), self.paths());
+        let known = |o: &Output| (o.dac, reference(o.vref), o.paths.mask()) == now;
+        if outputs.iter().any(known) {
+            return Ok(());
+        }
+        let [last, next] = outputs;
+        Err(format!(
+            "sets DAC0 to {code} with VREF.DAC0REF {:#04x} and the paths {:#04x} partway through \
+             a pass, which is neither the last output, {last:?}, nor the next, {next:?}",
+            now.1, now.2
+        ))
+    }
+
+    fn paths_asked_for(&self) -> Result<(), String> {
+        let paths = self.paths();
+        match &self.outputs {
+            Some(outputs) if paths != 0 && outputs.iter().all(|o| o.paths.mask() != paths) => {
+                Err(format!(
+                    "leaves the power paths at {paths:#04x} partway through a pass, which is \
+                     neither the last output's nor the next's"
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// §18.3.3
@@ -2673,8 +2730,9 @@ impl Chip {
         } else if after & !before != 0 {
             self.dac_quiet(&format!("turns power paths {:#04x} on", after & !before))
         } else {
-            self.dac_zero(&format!("turns power paths {:#04x} off", before & !after))
+            self.dac_quiet(&format!("turns power paths {:#04x} off", before & !after))
         };
+        let checked = checked.and_then(|()| self.paths_asked_for());
         if checked.is_err() {
             // A refused write changes nothing, so a test can carry on.
             *self.io_mut(a) = old;
@@ -2774,6 +2832,7 @@ impl Chip {
                         .into(),
                 );
             }
+            self.dac.hurried = None;
         }
         Ok(())
     }
@@ -2807,6 +2866,9 @@ impl Chip {
                 self.dac_quiet("raises VREF.DAC0REF to 2.5 V")?;
             } else if self.enabled_high() {
                 self.dac_zero("lowers VREF.DAC0REF to 1.024 V")?;
+                // A turn-off doesn't wait, in the stock order, so this is only
+                // refused if the light carries on.
+                self.dac.hurried = self.dac_quiet("lowers VREF.DAC0REF to 1.024 V").err();
             }
             self.vref_changed_at = self.now;
         }
@@ -2836,9 +2898,13 @@ impl Chip {
                      inside the {VREF_SETTLE_CYCLES} clocks table 38-18 gives a change"
                 ));
             }
+            if let Some(hurried) = self.dac.hurried.take() {
+                return Err(hurried);
+            }
+            self.asked_for(code)?;
         }
         if code == 0 && self.dac.code != 0 {
-            self.dac.zero_since = self.now;
+            self.dac.zero_since = self.clocks();
         }
         self.dac.code = code;
         Ok(())
@@ -3180,6 +3246,13 @@ impl Chip {
             }
         }
         Ok(())
+    }
+}
+
+const fn reference(vref: Vref) -> u8 {
+    match vref {
+        Vref::V1024 => VREF_REFSEL_1V024,
+        Vref::V2500 => VREF_REFSEL_2V500,
     }
 }
 
@@ -3754,16 +3827,18 @@ mod tests {
     }
 
     #[test]
-    fn a_raised_reference_or_an_added_path_wants_dac0_quiet() {
+    fn a_raised_reference_or_a_changed_path_wants_dac0_quiet() {
         let raise = |chip: &mut Chip| poke(chip, reg::VREF_DAC0REF, VREF_REFSEL_2V500);
-        let add = |chip: &mut Chip| poke(chip, reg::VPORTA_OUT, Paths::Moon.mask());
-        for change in [raise, add] {
+        let add = |chip: &mut Chip| poke(chip, reg::VPORTA_OUT, PATHS);
+        let remove = |chip: &mut Chip| poke(chip, reg::VPORTA_OUT, 0);
+        for change in [raise, add, remove] {
             let mut chip = lit();
+            poke(&mut chip, reg::VPORTA_OUT, Paths::Moon.mask()).unwrap();
             dac(&mut chip, 100).unwrap();
             let err = change(&mut chip).unwrap_err();
             assert!(err.contains("with PC1 high and DAC0 at 100"), "{err}");
             dac(&mut chip, 0).unwrap();
-            wait(&mut chip, DAC_SETTLE_CYCLES - 1);
+            wait(&mut chip, DAC_FALL_CYCLES - 1);
             let err = change(&mut chip).unwrap_err();
             assert!(err.contains("table 38-23"), "{err}");
             wait(&mut chip, 1);
@@ -3772,7 +3847,69 @@ mod tests {
     }
 
     #[test]
-    fn a_lowered_reference_or_a_removed_path_wants_dac0_at_0_but_no_wait() {
+    fn a_reference_lowered_at_once_is_only_for_a_light_going_off() {
+        let lowered = || {
+            let mut chip = lit();
+            poke(&mut chip, reg::VREF_DAC0REF, VREF_REFSEL_2V500).unwrap();
+            wait(&mut chip, VREF_SETTLE_CYCLES);
+            dac(&mut chip, 500).unwrap();
+            dac(&mut chip, 0).unwrap();
+            poke(&mut chip, reg::VREF_DAC0REF, VREF_REFSEL_1V024).unwrap();
+            chip
+        };
+        let mut chip = lowered();
+        wait(&mut chip, DAC_FALL_CYCLES);
+        let err = dac(&mut chip, 5).unwrap_err();
+        assert!(err.contains("lowers VREF.DAC0REF to 1.024 V"), "{err}");
+        assert!(err.contains("table 38-23"), "{err}");
+        let mut chip = lowered();
+        poke(&mut chip, reg::VPORTC_OUT, 0).unwrap();
+        poke(&mut chip, reg::VPORTC_OUT, ENABLE).unwrap();
+        wait(&mut chip, BOOST_START_CYCLES);
+        dac(&mut chip, 5).unwrap();
+    }
+
+    #[test]
+    fn partway_through_a_pass_only_the_last_output_and_the_next_are_shown() {
+        let (last, next) = (ramp::output(1), ramp::output(CEILING));
+        assert!(last.vref != next.vref && last.paths != next.paths && last.dac != next.dac);
+        let known = || {
+            let mut chip = lit();
+            chip.outputs = Some([last, next]);
+            chip
+        };
+        let mut chip = known();
+        poke(&mut chip, reg::VPORTA_OUT, last.paths.mask()).unwrap();
+        for code in [next.dac, last.dac + 1] {
+            let err = dac(&mut chip, code).unwrap_err();
+            assert!(err.contains("partway through a pass"), "{err}");
+        }
+        dac(&mut chip, last.dac).unwrap();
+        dac(&mut chip, 0).unwrap();
+        wait(&mut chip, DAC_FALL_CYCLES);
+        poke(&mut chip, reg::VPORTA_OUT, 0).unwrap();
+
+        let mut chip = known();
+        let err = refused(&mut chip, reg::VPORTA_OUT, Paths::Low.mask());
+        assert!(err.contains("the power paths at 0xc0 partway"), "{err}");
+        poke(&mut chip, reg::VREF_DAC0REF, VREF_REFSEL_2V500).unwrap();
+        poke(&mut chip, reg::VPORTA_OUT, next.paths.mask()).unwrap();
+        wait(&mut chip, VREF_SETTLE_CYCLES);
+        dac(&mut chip, next.dac).unwrap();
+    }
+
+    #[test]
+    fn a_taken_branch_counts_as_two_clocks_towards_dac0s_fall() {
+        // `dec r16` then `brne` back to it, as `hw::spin` has them.
+        let mut sim = sim([ldi(16, 3), 0x950A, 0xF7F1]);
+        while sim.cpu.pc < 3 {
+            sim.step().unwrap();
+        }
+        assert_eq!((sim.chip.now, sim.chip.clocks()), (7, 9));
+    }
+
+    #[test]
+    fn a_lowered_reference_or_a_removed_path_wants_dac0_at_0() {
         let mut chip = lit();
         poke(&mut chip, reg::VREF_DAC0REF, VREF_REFSEL_2V500).unwrap();
         poke(&mut chip, reg::VPORTA_OUT, Paths::High.mask()).unwrap();
@@ -3787,6 +3924,7 @@ mod tests {
         assert!(err.contains("lowers VREF.DAC0REF"), "{err}");
         dac(&mut chip, 0).unwrap();
         poke(&mut chip, reg::VREF_DAC0REF, VREF_REFSEL_1V024).unwrap();
+        wait(&mut chip, DAC_FALL_CYCLES);
         poke(&mut chip, reg::VPORTA_OUT, Paths::Low.mask()).unwrap();
         let mut chip = dark();
         poke(&mut chip, reg::VPORTA_OUT, Paths::High.mask()).unwrap();
@@ -3800,7 +3938,7 @@ mod tests {
         let err = refused(&mut chip, reg::VPORTC_OUT, 0);
         assert!(err.contains("drops PC1 with DAC0 still at 10"), "{err}");
         dac(&mut chip, 0).unwrap();
-        wait(&mut chip, DAC_SETTLE_CYCLES);
+        wait(&mut chip, DAC_FALL_CYCLES);
         poke(&mut chip, reg::VREF_DAC0REF, VREF_REFSEL_2V500).unwrap();
         let err = refused(&mut chip, reg::VPORTC_OUT, 0);
         assert!(err.contains("VREF.DAC0REF still above"), "{err}");
