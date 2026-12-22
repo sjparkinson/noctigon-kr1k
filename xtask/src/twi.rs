@@ -45,6 +45,10 @@ pub enum Fault {
     Absent,
     SdaLow,
     SclLow,
+    /// Acknowledges its address, then nothing after.
+    NackedRegister,
+    /// Acknowledges a register too, but no value for it, and drops the value.
+    NackedData,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +256,10 @@ impl Twi {
         self.on
     }
 
+    pub const fn sending(&self) -> bool {
+        self.sending.is_some()
+    }
+
     /// Main clocks in an SCL period, by equation 1 of §29.3.2.2.1 with no rise time.
     fn period(&self) -> u32 {
         10 + u32::from(2 * u16::from(self.baud))
@@ -282,15 +290,16 @@ impl Twi {
                 return Ok(());
             }
             (Byte::Address(address), fault) => {
-                self.flags |= TWI_CLKHOLD;
-                if fault == Fault::None && address == ADDRESS << 1 {
-                    self.flags &= !TWI_RXACK;
+                if fault != Fault::Absent && address == ADDRESS << 1 {
+                    self.flags = self.flags & !TWI_RXACK | TWI_CLKHOLD;
                     self.pointer = Some(None);
                 } else {
-                    self.flags |= TWI_RXACK;
-                    self.failures = self.failures.saturating_add(1);
-                    self.gave_up = true;
+                    self.nack();
                 }
+            }
+            (Byte::Data(_), Fault::NackedRegister) if self.pointer == Some(None) => self.nack(),
+            (Byte::Data(_), Fault::NackedData) if matches!(self.pointer, Some(Some(_))) => {
+                self.nack();
             }
             (Byte::Data(value), _) => {
                 self.flags = self.flags & !TWI_RXACK | TWI_CLKHOLD;
@@ -317,6 +326,12 @@ impl Twi {
             }
         }
         Ok(())
+    }
+
+    const fn nack(&mut self) {
+        self.flags |= TWI_CLKHOLD | TWI_RXACK;
+        self.failures = self.failures.saturating_add(1);
+        self.gave_up = true;
     }
 
     pub fn status(&mut self, now: u64, pc1_high: bool) -> Result<u8, String> {
@@ -652,6 +667,27 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("giving up"), "{err}");
         assert_eq!(twi.failures, 1);
+    }
+
+    #[test]
+    fn a_nacked_register_or_value_is_dropped_and_ends_the_update() {
+        for (fault, acked) in [(Fault::NackedRegister, 0), (Fault::NackedData, 1)] {
+            let mut twi = on(fault);
+            twi.write(0, reg::TWI0_MADDR, ADDRESS << 1, false).unwrap();
+            let mut now = 10 * PERIOD;
+            for (n, byte) in [GCR1, CHIPEN].into_iter().take(acked + 1).enumerate() {
+                assert_eq!(twi.status(now, false).unwrap() & TWI_RXACK, 0);
+                twi.write(now, reg::TWI0_MDATA, byte, false).unwrap();
+                now += 9 * PERIOD;
+                let nacked = twi.status(now, false).unwrap() & TWI_RXACK != 0;
+                assert_eq!(nacked, n == acked, "{fault:?}");
+            }
+            assert!(!twi.aw2016.awake() && twi.failures == 1);
+            let err = twi.write(now, reg::TWI0_MDATA, CHIPEN, false).unwrap_err();
+            assert!(err.contains("after a NACK"), "{err}");
+            twi.write(now, reg::TWI0_MCTRLB, TWI_MCMD_STOP, false)
+                .unwrap();
+        }
     }
 
     #[test]

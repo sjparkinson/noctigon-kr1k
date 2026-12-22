@@ -159,6 +159,7 @@ pub struct Report {
     pub off_instructions: u64,
     pub handler_instructions: u64,
     pub landed: u32,
+    ticks_landed: u32,
     last_new: u32,
 }
 
@@ -169,12 +170,14 @@ impl Report {
         self.off_instructions = self.off_instructions.max(run.off_instructions);
         self.handler_instructions = self.handler_instructions.max(run.handler_instructions);
         self.landed = self.landed.saturating_add(run.landed);
+        self.ticks_landed = self.ticks_landed.saturating_add(run.ticks_landed);
     }
 
     fn take(&mut self, sim: &Sim) {
         self.stack = self.stack.max(sim.stack());
         self.handler_instructions = self.handler_instructions.max(sim.longest_handler);
         self.landed = self.landed.saturating_add(sim.landed);
+        self.ticks_landed = self.ticks_landed.saturating_add(sim.ticks_landed);
         self.last_new = self.last_new.max(sim.last_new);
     }
 }
@@ -245,6 +248,8 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
     boot_order(linked.boot(signed.clone())?).map_err(|e| format!("start-up order: {e}"))?;
     unhandled_interrupt(power_on()?)
         .map_err(|e| format!("with an interrupt that has no handler: {e}"))?;
+    unhandled_mid_transfer(power_on()?)
+        .map_err(|e| format!("with an unhandled interrupt mid-transfer: {e}"))?;
     let power_on = &power_on;
     let reports: Vec<Result<Report, String>> = thread::scope(|scope| {
         let spawn = |(check, name): (FaultCheck, &'static str)| {
@@ -285,8 +290,8 @@ pub fn check(elf: &Elf) -> Result<Report, String> {
     if report.off_instructions == 0 {
         return Err("never powered down".into());
     }
-    if report.landed == 0 {
-        return Err("no interrupt ever landed mid-pass, so this checked nothing".into());
+    if report.landed == 0 || report.ticks_landed == 0 {
+        return Err("no interrupt or no tick ever landed, so this checked nothing".into());
     }
     Ok(report)
 }
@@ -303,7 +308,8 @@ const FAULTS: [(FaultCheck, &str); 6] = [
     (switch_stuck, "with the switch stuck down"),
     (vddio2_missing, "with VDDIO2 missing"),
 ];
-const LATE_FAULTS: [(FaultCheck, &str); 16] = [
+const LATE_FAULTS: [(FaultCheck, &str); 21] = [
+    (stale_edges, "resting, with an edge on every slow tick"),
     (watchdog_reset, "after a watchdog reset"),
     (fast_ticks, "with the fastest ticks"),
     (found_set, "with DAC0, the paths and the aux left on"),
@@ -323,6 +329,26 @@ const LATE_FAULTS: [(FaultCheck, &str); 16] = [
     (
         fast_ticks_bad_bus,
         "with the fastest ticks and SCL held low",
+    ),
+    (
+        |sim, report| bad_bus(sim, Fault::NackedRegister, report),
+        "with the AW2016 refusing every register",
+    ),
+    (
+        |sim, report| bad_bus(sim, Fault::NackedData, report),
+        "with the AW2016 refusing every value",
+    ),
+    (
+        |sim, report| bus_goes(sim, u32::MAX, 5, report),
+        "with the AW2016 gone while lit",
+    ),
+    (
+        |sim, report| bus_goes(sim, 4, 4, report),
+        "with the AW2016 back after four failures",
+    ),
+    (
+        |sim, report| bus_goes(sim, 2, 2, report),
+        "with the AW2016 back after two failures",
     ),
     (vddio2_drops, "with VDDIO2 going while lit"),
     (vddio2_dips, "with VDDIO2 dipping for less than a tick"),
@@ -346,7 +372,6 @@ const LATE_FAULTS: [(FaultCheck, &str); 16] = [
         |sim, report| resting(sim, PitPhase::Late, report),
         "resting, the PIT's first tick late",
     ),
-    (stale_edges, "resting, with an edge on every slow tick"),
 ];
 
 const LANDING_MARGIN: u32 = 2 * int::u32_from_u16(TICKS_PER_SECOND);
@@ -813,6 +838,36 @@ fn bad_bus(mut sim: Sim, fault: Fault, report: &mut Report) -> Result<(), String
     Ok(())
 }
 
+/// The bus goes a second in, with the aux lit, and comes back once it's failed
+/// `until` times. `failures` is how many updates should fail in all.
+fn bus_goes(mut sim: Sim, until: u32, failures: u32, report: &mut Report) -> Result<(), String> {
+    sim.outage = Some(Outage {
+        from: TICKS_PER_SECOND.into(),
+        failures: until,
+    });
+    let samples = script("wait:2s 1C wait:2s 1C wait:12s")?;
+    let end = in_step(&mut sim, samples, report)?;
+    ends_off(end)?;
+    let chip = &sim.chip;
+    if (chip.pc1_rises, chip.rose_with_aux_lit) != (1, 1) {
+        return Err(format!(
+            "PC1 rose {} times, {} of them with the aux still lit, not once with them lit",
+            chip.pc1_rises, chip.rose_with_aux_lit
+        ));
+    }
+    if chip.twi.failures != failures {
+        return Err(format!(
+            "{} updates failed, not {failures}: four tries to turn the aux off, and one at a \
+             colour",
+            chip.twi.failures
+        ));
+    }
+    if chip.slow_ticks == 0 {
+        return Err("never rested on the slow PIT once the bus had gone".into());
+    }
+    Ok(())
+}
+
 /// Instructions from dropping PC1 to the `sleep`.
 const HALT_BUDGET: u64 = 100;
 /// PIT periods.
@@ -944,6 +999,31 @@ fn unhandled_interrupt(mut sim: Sim) -> Result<(), String> {
             "no wdr within {FEED_TICKS} ticks of the light coming on"
         ));
     }
+    halts_for_good(&mut sim)
+}
+
+/// The aux come back on in the pass that turns the light off, and go first.
+fn unhandled_mid_transfer(mut sim: Sim) -> Result<(), String> {
+    lit(&mut sim, TICKS_PER_SECOND / 4, &mut Report::default())?;
+    sim.chip.outputs = None;
+    for pressed in [true, true, true, true, false] {
+        sim.tick(pressed)?;
+    }
+    for _ in 0..8 * TICK_BUDGET {
+        if sim.chip.twi.sending() {
+            break;
+        }
+        sim.step()?;
+    }
+    if !sim.chip.twi.sending() || !sim.chip.enabled_high() {
+        return Err("no transfer to interrupt with the light on, so this checked nothing".into());
+    }
+    halts_for_good(&mut sim)
+}
+
+/// With PD4's flag up too, as an edge in the same moment has it.
+fn halts_for_good(sim: &mut Sim) -> Result<(), String> {
+    sim.chip.portd_flags |= SWITCH;
     sim.chip.force_interrupt(VECTOR_UNHANDLED);
     for _ in 0..HALT_BUDGET {
         if sim.chip.down {
@@ -1037,6 +1117,12 @@ fn in_step_with(
             sim.chip.wdt.feeds,
             sim.late_edges,
         );
+        if let Some(outage) = sim.outage {
+            let twi = &mut sim.chip.twi;
+            let out = tick >= outage.from && twi.failures < outage.failures;
+            twi.fault = if out { Fault::Absent } else { Fault::None };
+            rig.bus_fails = out;
+        }
         let last = rig.output();
         let mut ends: Vec<End> = rig.sample(sample.pressed, &scene).into_iter().collect();
         sim.chip.outputs = Some([last, rig.output()]);
@@ -1189,7 +1275,7 @@ impl AuxWatch {
             ));
         }
         self.failed = self.failed.saturating_add(u8::from(failed));
-        if twi.fault != Fault::None {
+        if twi.fault != Fault::None || self.failed >= tries {
             return Ok(());
         }
         let shown = twi.aw2016.colour()?;
@@ -1466,13 +1552,26 @@ struct Sim {
     longest_handler: u64,
     landing: Landing,
     /// Indexed by word address.
-    reached: Vec<bool>,
+    reached: Vec<u8>,
     tick_no: u32,
     last_new: u32,
     landed: u32,
+    ticks_landed: u32,
+    /// In `Chip::now`.
+    slow_landed_at: u64,
+    /// The main loop's latest instructions, by word address, newest last.
+    lately: [u32; 24],
+    outage: Option<Outage>,
     /// Switch edges handled since the main loop last read it, with no tick
     /// since. Only those can end a slow sleep with no library pass to match.
     late_edges: u32,
+}
+
+/// The AW2016's bus going bad from a tick on, until it's failed this often.
+#[derive(Clone, Copy)]
+struct Outage {
+    from: u32,
+    failures: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1506,44 +1605,105 @@ impl Sim {
             handler_steps: 0,
             longest_handler: 0,
             landing: Landing::Off,
-            reached: vec![false; FLASH_SIZE / 2],
+            reached: vec![0; FLASH_SIZE / 2],
             tick_no: 0,
             last_new: 0,
             landed: 0,
+            ticks_landed: 0,
+            slow_landed_at: 0,
+            lately: [0; 24],
+            outage: None,
             late_edges: 0,
         })
     }
 
+    // Bits of `reached`, one for each way an interrupt lands on an instruction.
+    const REACHED: u8 = 1 << 0;
+    const REACHED_SLOW: u8 = 1 << 1;
+    const REACHED_BY_TICK: u8 = 1 << 2;
+    /// One of the last instructions run before a sleep.
+    const BEFORE_SLEEP: u8 = 1 << 3;
+
+    fn mark_before_sleep(&mut self) {
+        for &pc in &self.lately {
+            if let Some(seen) = usize::try_from(pc)
+                .ok()
+                .and_then(|pc| self.reached.get_mut(pc))
+            {
+                *seen |= Self::BEFORE_SLEEP;
+            }
+        }
+    }
+
     /// A landed CAPT counts towards `hw::wait_for_tick`'s deadline, so the
     /// run that checks the deadline leaves landing off.
-    fn land(&mut self) {
+    fn land(&mut self) -> Result<(), String> {
         if matches!(self.landing, Landing::Off) || self.cpu.handling.is_some() || self.cpu.asleep {
-            return;
+            return Ok(());
         }
         let chip = &mut self.chip;
         let bounce =
             chip.enabled & 1 << VECTOR_PORTD != 0 && senses(chip.io(SWITCH_CTRL) & PORT_ISC);
         let period = chip.enabled & 1 << VECTOR_TCB0 != 0;
         if !bounce && !period {
-            return;
+            return Ok(());
         }
+        // Early by under a TCB0 period, once the pass has slept, so a tick is
+        // never lost and the watchdog's window stays shut for long enough.
+        let tick = period
+            && !chip.pit_flag
+            && !chip.osc32k_stopped
+            && chip.slept_at > chip.tick_taken_at
+            && chip.next_pit.saturating_sub(chip.now) < TIMER_PERIOD;
         let reached = usize::try_from(self.cpu.pc)
             .ok()
             .and_then(|pc| self.reached.get_mut(pc));
-        if let Some(seen @ false) = reached {
-            *seen = true;
-            self.last_new = self.tick_no;
-            if let Landing::Until(_) = self.landing {
-                if bounce {
-                    chip.portd_flags |= SWITCH;
-                }
-                if period && !chip.tcb.capt {
-                    chip.tcb.capt = true;
-                    chip.tcb.capt_up_at = chip.now;
-                }
-                self.landed = self.landed.saturating_add(1);
+        let Some(seen) = reached else {
+            return Ok(());
+        };
+        // One edge a sleep, since an earlier one's flag would hide a later one
+        // that's missed.
+        let slow = bounce
+            && *seen & Self::BEFORE_SLEEP != 0
+            && chip.pit() == Pit::Slow
+            && chip.portd_flags == 0
+            && chip.io(reg::GPR_GPR2) == 0
+            && chip.slept_at > self.slow_landed_at;
+        let mut ways = Self::REACHED;
+        for (way, bit) in [(slow, Self::REACHED_SLOW), (tick, Self::REACHED_BY_TICK)] {
+            if way {
+                ways |= bit;
             }
         }
+        let new = ways & !*seen;
+        if new & Self::REACHED_SLOW != 0 {
+            self.slow_landed_at = chip.now;
+        }
+        if new == 0 {
+            return Ok(());
+        }
+        *seen |= new;
+        self.last_new = self.tick_no;
+        if !matches!(self.landing, Landing::Until(_)) {
+            return Ok(());
+        }
+        if new & (Self::REACHED | Self::REACHED_SLOW) != 0 {
+            if bounce {
+                chip.portd_flags |= SWITCH;
+            }
+            if period && !chip.tcb.capt {
+                chip.tcb.capt = true;
+                chip.tcb.capt_up_at = chip.now;
+            }
+            self.landed = self.landed.saturating_add(1);
+        }
+        if new & Self::REACHED_BY_TICK != 0 {
+            chip.next_pit = chip.now;
+            chip.plan_next_event();
+            chip.advance_to(chip.now)?;
+            self.ticks_landed = self.ticks_landed.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// Bytes.
@@ -1559,7 +1719,16 @@ impl Sim {
         self.chip.in_handler = handling.is_some() && !self.abandoned;
         let branch = awake && self.chip.fetch(self.cpu.pc).is_some_and(is_branch);
         let next = self.cpu.pc.wrapping_add(1);
+        if awake && handling.is_none() {
+            self.lately.rotate_left(1);
+            if let Some(last) = self.lately.last_mut() {
+                *last = self.cpu.pc;
+            }
+        }
         self.cpu.step(&mut self.chip)?;
+        if awake && self.cpu.asleep {
+            self.mark_before_sleep();
+        }
         if branch && self.cpu.handling == handling && self.cpu.pc != next {
             self.chip.branches = self.chip.branches.saturating_add(1);
         }
@@ -1608,8 +1777,7 @@ impl Sim {
                 vector_name(vector)
             ));
         }
-        self.land();
-        Ok(())
+        self.land()
     }
 
     /// `before` is what the CPU was handling before the step just run.
@@ -2046,6 +2214,8 @@ struct Chip {
     pc1_rises: u32,
     twi: Twi,
     aux_unwired: bool,
+    rose_with_aux_lit: u32,
+    slept_at: u64,
 }
 
 impl Chip {
@@ -2111,6 +2281,8 @@ impl Chip {
             pc1_rises: 0,
             twi: Twi::new(),
             aux_unwired: false,
+            rose_with_aux_lit: 0,
+            slept_at: 0,
         };
         *chip.io_mut(reg::CLKCTRL_OSCHFCTRLA) = OSCHF_4MHZ;
         chip
@@ -2978,7 +3150,10 @@ impl Chip {
                 );
             }
             self.twi.catch_up(self.now, false)?;
-            if self.twi.aw2016.lit() {
+            // The main light doesn't wait for a bus that's failing.
+            if self.twi.aw2016.lit() && self.twi.fault != Fault::None {
+                self.rose_with_aux_lit = self.rose_with_aux_lit.saturating_add(1);
+            } else if self.twi.aw2016.lit() {
                 return Err(
                     "raises PC1 with the aux lit: they go out before the main LED comes on".into(),
                 );
@@ -3666,6 +3841,26 @@ impl Bus for Chip {
             return Err("sleeps with no interrupt enabled that could wake it".into());
         }
         self.down = wakes == 0;
+        self.slept_at = self.now;
+        if self.down {
+            if self.portd_flags != 0 {
+                return Err(
+                    "stops for good with PD4's interrupt flag still up, which could wake it".into(),
+                );
+            }
+        } else if self.io(reg::GPR_GPR0) != 0 {
+            return Err(
+                "sleeps with a tick its handler has already flagged in GPR0, so the pass waits \
+                 for the next one"
+                    .into(),
+            );
+        } else if self.io(reg::GPR_GPR2) != 0 && self.pit() == Pit::Slow {
+            return Err(
+                "sleeps on the slow PIT with a switch edge its handler has already flagged in \
+                 GPR2, so the click waits up to a second"
+                    .into(),
+            );
+        }
         Ok(wakes != 0)
     }
 
@@ -5651,6 +5846,37 @@ mod tests {
         }
         let err = sim.tick(false).unwrap_err();
         assert!(err.starts_with("asleep: the watchdog went 6"), "{err}");
+    }
+
+    #[test]
+    fn sleep_wants_every_flag_it_would_lose_taken_first() {
+        let awake = |change: fn(&mut Chip)| {
+            let mut sim = ticking();
+            sim.tick(false).unwrap();
+            change(&mut sim.chip);
+            sim.chip.sleep()
+        };
+        assert_eq!(awake(|_| {}), Ok(true));
+        let tick = awake(|chip| chip.io[reg::GPR_GPR0] = 1).unwrap_err();
+        assert!(tick.contains("flagged in GPR0"), "{tick}");
+        assert_eq!(awake(|chip| chip.io[reg::GPR_GPR2] = 1), Ok(true));
+        let edge = awake(|chip| {
+            chip.io[reg::GPR_GPR2] = 1;
+            chip.io[reg::RTC_PITCTRLA] = regs::RTC_PERIOD_CYC32768 | RTC_PITEN;
+        });
+        assert!(edge.unwrap_err().contains("flagged in GPR2"));
+        let stopped = |flags: u8| {
+            awake(match flags {
+                0 => |chip| chip.enabled = 0,
+                _ => |chip| (chip.enabled, chip.portd_flags) = (0, SWITCH),
+            })
+        };
+        assert_eq!(stopped(0), Ok(false));
+        assert!(
+            stopped(SWITCH)
+                .unwrap_err()
+                .contains("PD4's interrupt flag")
+        );
     }
 
     #[test]
